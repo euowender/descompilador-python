@@ -4,6 +4,7 @@
     python -m descompilador module.pyc --json     structured report
     python -m descompilador module.py             compile, then disassemble
     python -m descompilador module.pyc --header   header fields only
+    python -m descompilador module.pyc --source   reconstructed expressions
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from pathlib import Path
 from .errors import DecompilerError
 from .header import parse_header
 from .reader import compile_source, load_pyc
-from .report import analyze, render_text
+from .report import analyze, render_source, render_text
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -27,6 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("path", help="a .pyc file, or a .py file to compile first")
     parser.add_argument("--json", action="store_true", help="emit the structured report as JSON")
     parser.add_argument("--header", action="store_true", help="print only the .pyc header fields")
+    parser.add_argument("--source", action="store_true", help="print reconstructed expressions as source")
     return parser
 
 
@@ -56,7 +58,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     report = analyze(code)
-    if args.json:
+    if args.source:
+        print(render_source(report))
+    elif args.json:
         payload = {
             "path": str(path),
             "header": header.to_dict() if header else None,

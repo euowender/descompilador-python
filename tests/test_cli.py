@@ -43,6 +43,24 @@ class CliTests(unittest.TestCase):
         self.assertEqual(payload["code"]["children"][0]["name"], "f")
         self.assertGreater(payload["instruction_count"], 0)
 
+    def test_source_reconstruction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write(tmp, "sample.py", "total = price * quantity\nprint(total)\n")
+            code, out, _ = self.run_cli([path, "--source"])
+        self.assertEqual(code, 0)
+        self.assertIn("total = price * quantity", out)
+        self.assertIn("print(total)", out)
+
+    def test_json_includes_expressions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write(tmp, "sample.pyc", make_pyc("x = a + b\n"))
+            code, out, _ = self.run_cli([path, "--json"])
+        payload = json.loads(out)
+        self.assertEqual(code, 0)
+        expressions = payload["code"]["expressions"]
+        self.assertTrue(expressions["complete"])
+        self.assertEqual(expressions["statements"][0]["text"], "x = a + b")
+
     def test_header_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = self.write(tmp, "sample.pyc", make_pyc("x = 1\n", flags=0b01))

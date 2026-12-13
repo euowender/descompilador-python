@@ -7,7 +7,9 @@ is actually recovered instead of a demo that only works on toy inputs.
 
 ## Status
 
-Phase 1 of 6 is implemented: the foundation every later phase consumes.
+Phases 1 and 2 of 6 are implemented.
+
+Phase 1, the foundation every later phase consumes:
 
 - `.pyc` reader with full header validation (PEP 552): magic number,
   timestamp-based and hash-based invalidation flags, source mtime,
@@ -25,13 +27,38 @@ Phase 1 of 6 is implemented: the foundation every later phase consumes.
   text disassembly.
 - Command line interface for `.pyc` and `.py` inputs, with JSON output.
 
-Nothing here recovers source code yet. That is deliberate: the phases
-below build on this layer, and each one ships only when its tests pass.
+Phase 2, expression reconstruction from the operand stack:
+
+- A stack simulator walks one code object holding expression trees
+  instead of values. Loads push leaves, operators combine them, and
+  stores become statements: assignments (including chained, tuple,
+  unpacking with a starred target, annotated and augmented),
+  expression statements, `return`, `del`, `raise` and imports.
+- Rendering follows Python operator precedence and associativity, so
+  parentheses appear exactly where removing them would change the
+  meaning: `(a + b) * c`, `a - (b - c)`, `-a ** 2`, `not (a and b)`.
+  The test suite parses the rendered output back and compares ASTs.
+- Short-circuit operators are reconstructed from their compiler
+  patterns: `and`/`or` from `COPY` plus a conditional jump, and
+  chained comparisons such as `a < b <= c` from the
+  `SWAP`/`COPY`/`COMPARE_OP` sequence, including the duplicated
+  continuation block the compiler emits for the false path.
+- Calls with positional, keyword, `*args` and `**kwargs` arguments,
+  method calls, attribute and subscript access with slices,
+  list/tuple/set/dict displays with unpacking, f-strings with
+  conversions and format specs, walrus assignments, `await` and
+  `yield from` send loops.
+
+What is not recovered yet is reported, never guessed. Control flow
+(`if`, loops, `try`, conditional expressions, comprehensions) stops
+reconstruction at the barrier instruction with the statements before
+it kept; that is phase 3. Function and class bodies appear as
+`<function name>` placeholders; that is phase 4.
 
 ## Roadmap
 
 1. `.pyc` reader and disassembler with tests and CI. **Done.**
-2. Expression reconstruction from the operand stack.
+2. Expression reconstruction from the operand stack. **Done.**
 3. Control-flow reconstruction (`if`, `while`, `for`, `try`).
 4. Functions, classes and comprehensions.
 5. Recovery metric against a corpus of real programs, with an honest
@@ -44,17 +71,26 @@ below build on this layer, and each one ships only when its tests pass.
 PYTHONPATH=src python -m descompilador module.pyc
 PYTHONPATH=src python -m descompilador module.pyc --json
 PYTHONPATH=src python -m descompilador module.pyc --header
-PYTHONPATH=src python -m descompilador module.py
+PYTHONPATH=src python -m descompilador module.pyc --source
+PYTHONPATH=src python -m descompilador module.py --source
 ```
 
-Example output:
+`--source` prints the reconstructed statements; nested code objects
+follow under a comment header until phase 4 splices bodies into the
+enclosing source. The JSON report carries the same reconstruction
+under `code.expressions`, with a `complete` flag and the list of
+unsupported instructions when a barrier stopped the recovery.
+
+Example, from a module with `total = price * quantity` and a function
+whose body uses a loop:
 
 ```text
-sample.pyc: .pyc, timestamp-based, magic cb0d0d0a
-code object <module> (file sample.py, line 1, 9 instructions, 1 blocks)
-     0     0  RESUME
-     2     1  LOAD_CONST                   1
-     4        STORE_NAME                   x
+total = price * quantity
+summarize = <function summarize>
+# unsupported: MAKE_FUNCTION at offset 14: body of summarize lands in phase 4
+# code object summarize
+result = 0
+# unsupported: GET_ITER at offset 8: control flow and statement forms land in phase 3
 ```
 
 ## Security note
@@ -73,7 +109,11 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 The suite covers header parsing for both invalidation modes, foreign
 magic rejection, corrupt and non-code payloads, operand resolution,
 jump targets, block splitting, control-flow edges (including loop
-back-edges), nested code objects and every CLI mode and error path.
+back-edges), nested code objects, every CLI mode and error path, and
+expression reconstruction: precedence round-trips verified by parsing
+the rendered source back to an equal AST, short-circuit and chained
+comparisons, calls, collections, f-strings, imports, tuple swaps,
+await/yield-from, and the barrier behaviour at control flow.
 
 ## Requirements
 

@@ -7,6 +7,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from .blocks import BasicBlock, Edge, control_flow_edges, split_blocks
+from .expressions import Reconstruction, reconstruct
 from .instructions import Instruction, decode
 from .reader import nested_code_objects
 
@@ -27,6 +28,7 @@ class CodeReport:
     blocks: tuple[BasicBlock, ...]
     edges: tuple[Edge, ...]
     children: tuple["CodeReport", ...]
+    expressions: Reconstruction
 
     @property
     def instruction_count(self) -> int:
@@ -57,6 +59,7 @@ class CodeReport:
                 for block in self.blocks
             ],
             "edges": [edge.to_dict() for edge in self.edges],
+            "expressions": self.expressions.to_dict(),
             "children": [child.to_dict() for child in self.children],
         }
 
@@ -85,6 +88,7 @@ def analyze(code: types.CodeType) -> CodeReport:
         blocks=tuple(blocks),
         edges=tuple(control_flow_edges(blocks)),
         children=tuple(analyze(child) for child in nested_code_objects(code)),
+        expressions=reconstruct(code),
     )
 
 
@@ -106,4 +110,20 @@ def render_text(report: CodeReport, *, indent: int = 0) -> str:
     for child in report.children:
         lines.append("")
         lines.append(render_text(child, indent=indent + 1))
+    return "\n".join(lines)
+
+
+def render_source(report: CodeReport) -> str:
+    """Reconstructed statements for a code object and its children.
+
+    Nested code objects are shown under a comment header because
+    their bodies are not yet spliced into the enclosing source;
+    that is phase 4.
+    """
+    lines = [report.expressions.render()] if report.expressions.render() else []
+    for child in report.children:
+        lines.append(f"# code object {child.qualname}")
+        body = render_source(child)
+        if body:
+            lines.append(body)
     return "\n".join(lines)
