@@ -245,6 +245,10 @@ def _format_spec_text(spec: Expr) -> str:
         return spec.value.replace("{", "{{").replace("}", "}}")
     if spec.kind == "fstring":
         return _fstring_inner(spec)
+    if spec.kind == "formatted":
+        # Newer 3.12 patch releases pass the nested field directly
+        # instead of wrapping it in BUILD_STRING with an empty part.
+        return "{" + _render_formatted(spec) + "}"
     return "{" + spec.render() + "}"
 
 
