@@ -181,16 +181,18 @@ class StatementTests(unittest.TestCase):
 
 
 class BarrierTests(unittest.TestCase):
-    def test_control_flow_stops_with_statements_kept(self):
+    def test_control_flow_is_reconstructed(self):
         result = reconstruct(compile_source("x = 1\nif x:\n    y = 2\n"))
-        self.assertFalse(result.complete)
-        self.assertEqual([s.text for s in result.statements], ["x = 1"])
-        self.assertEqual(result.unsupported[0].opname, "POP_JUMP_IF_FALSE")
+        self.assertTrue(result.complete, result.render())
+        self.assertEqual(
+            [s.text for s in result.statements],
+            ["x = 1", "if x:\n    y = 2"],
+        )
 
-    def test_conditional_expression_is_a_barrier(self):
+    def test_conditional_expression_is_reconstructed(self):
         result = reconstruct(compile_source("x = 1 if cond else 2\n"))
-        self.assertFalse(result.complete)
-        self.assertEqual(result.statements, ())
+        self.assertTrue(result.complete, result.render())
+        self.assertEqual(result.statements[0].text, "if cond:\n    x = 1\nelse:\n    x = 2")
 
     def test_function_body_is_a_placeholder_not_invented(self):
         result = reconstruct(compile_source("def f(a=1):\n    return a\n"))

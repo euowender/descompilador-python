@@ -1,4 +1,4 @@
-"""Expression reconstruction from the operand stack (phase 2).
+"""Expression and control-flow reconstruction (phases 2 and 3).
 
 The simulator walks one code object in offset order, maintaining a
 stack of expression trees instead of values. Loads push leaves,
@@ -7,15 +7,22 @@ turn the top of the stack into a statement. Rendering walks the tree
 with Python's operator precedence, so parentheses appear exactly
 where removing them would change the meaning.
 
-Short-circuit operators are the one place where expression bytecode
-contains jumps: ``and``/``or`` and chained comparisons are recognised
-by their compiler patterns (``COPY`` + conditional jump, and
-``SWAP``/``COPY``/``COMPARE_OP`` respectively) and reconstructed as
-single expressions. Every other jump is control flow, which is
-phase 3: reconstruction stops at that instruction, keeps the
-statements recovered so far and reports the barrier instead of
-guessing. Function and class bodies are phase 4 and appear as
-explicit placeholders, never as invented source.
+Short-circuit operators are recognised by their compiler patterns
+(``COPY`` + conditional jump for ``and``/``or`` in value position,
+``SWAP``/``COPY``/``COMPARE_OP`` for chained comparisons). Statement
+level jumps are structured control flow: the parser captures the
+region each jump delimits and rebuilds ``if``/``elif``/``else``,
+``while`` and ``for`` (with ``else``, ``break`` and ``continue``),
+``try``/``except``/``else``/``finally`` from the exception table,
+``with``, ``assert`` and conditional expressions. The compiler
+duplicates short continuations after a branch instead of jumping to
+a merge point; identical statement suffixes on both paths are
+recognised as that duplicated continuation and emitted once, after
+the construct. Forms whose bytecode does not determine a unique
+structured reading (``match``, comprehensions, async iteration)
+stop reconstruction at a reported barrier instead of being guessed.
+Function and class bodies are phase 4 and appear as explicit
+placeholders, never as invented source.
 """
 
 from __future__ import annotations
@@ -26,22 +33,23 @@ from dataclasses import dataclass, field
 
 # Precedence levels, low to high, following the Python grammar.
 _PREC_YIELD = 1
-_PREC_WALRUS = 2
-_PREC_OR = 3
-_PREC_AND = 4
-_PREC_NOT = 5
-_PREC_COMPARE = 6
-_PREC_BIT_OR = 7
-_PREC_BIT_XOR = 8
-_PREC_BIT_AND = 9
-_PREC_SHIFT = 10
-_PREC_ADD = 11
-_PREC_MUL = 12
-_PREC_UNARY = 13
-_PREC_POWER = 14
-_PREC_AWAIT = 15
-_PREC_POSTFIX = 16
-_PREC_ATOM = 17
+_PREC_IFEXP = 2
+_PREC_WALRUS = 3
+_PREC_OR = 4
+_PREC_AND = 5
+_PREC_NOT = 6
+_PREC_COMPARE = 7
+_PREC_BIT_OR = 8
+_PREC_BIT_XOR = 9
+_PREC_BIT_AND = 10
+_PREC_SHIFT = 11
+_PREC_ADD = 12
+_PREC_MUL = 13
+_PREC_UNARY = 14
+_PREC_POWER = 15
+_PREC_AWAIT = 16
+_PREC_POSTFIX = 17
+_PREC_ATOM = 18
 
 _BINARY_PRECEDENCE = {
     "|": _PREC_BIT_OR,
@@ -91,6 +99,8 @@ class Expr:
             return _PREC_NOT if self.value == "not" else _PREC_UNARY
         if self.kind == "walrus":
             return _PREC_WALRUS
+        if self.kind == "ifexp":
+            return _PREC_IFEXP
         if self.kind in ("yield", "yield_from"):
             return _PREC_YIELD
         if self.kind == "await":
@@ -189,6 +199,14 @@ class Expr:
             return f"*{self.children[0].render(_PREC_POSTFIX)}"
         if kind == "walrus":
             return f"{self.value} := {self.children[0].render()}"
+        if kind == "ifexp":
+            body, condition, orelse = self.children
+            return (
+                f"{body.render(_PREC_IFEXP, strict=True)} if {condition.render(_PREC_OR)} "
+                f"else {orelse.render(_PREC_IFEXP)}"
+            )
+        if kind in ("iterator", "with_exit", "exception"):
+            return f"<{kind}>"
         if kind == "await":
             return f"await {self.children[0].render(_PREC_AWAIT)}"
         if kind == "yield":
@@ -338,22 +356,97 @@ class _PendingAssignment:
     augmented: str | None = None
 
 
+@dataclass(frozen=True)
+class _ExceptionEntry:
+    start: int
+    end: int
+    target: int
+    depth: int
+    lasti: bool
+
+
+def _parse_exception_table(code: types.CodeType) -> list[_ExceptionEntry]:
+    """Decode ``co_exceptiontable`` (varint quadruples, offsets x2)."""
+    data = code.co_exceptiontable
+    entries: list[_ExceptionEntry] = []
+    pos = 0
+
+    def varint() -> int:
+        nonlocal pos
+        value = 0
+        while True:
+            byte = data[pos]
+            pos += 1
+            value = (value << 6) | (byte & 0x3F)
+            if not byte & 0x40:
+                return value
+
+    while pos < len(data):
+        start = varint() * 2
+        end = start + varint() * 2
+        target = varint() * 2
+        depth_lasti = varint()
+        entries.append(_ExceptionEntry(start, end, target, depth_lasti >> 1, bool(depth_lasti & 1)))
+    return entries
+
+
+@dataclass
+class _LoopContext:
+    kind: str  # "for" or "while"
+    body_depth: int  # region depth of the loop body capture
+    continue_targets: tuple[int, ...]
+    exit_offset: int  # first offset after the loop body (else or merge)
+    break_target: int | None = None
+    break_continuation: list[Statement] | None = None
+
+
+@dataclass
+class _RegionResult:
+    statements: list[Statement]
+    terminated: bool
+    jump_exit: int | None
+
+
 @dataclass
 class _Simulator:
     code: types.CodeType
     instructions: list
     index: int = 0
     stack: list[Expr] = field(default_factory=list)
-    statements: list[Statement] = field(default_factory=list)
+    outputs: list[list[Statement]] = field(default_factory=lambda: [[]])
     unsupported: list[Unsupported] = field(default_factory=list)
     stopped: bool = False
-    skip_from: int | None = None
+    skip_offsets: set[int] = field(default_factory=set)
     pending: _PendingAssignment | None = None
     unpack_groups: dict[int, dict] = field(default_factory=dict)
     next_unpack_group: int = 0
     import_pending: dict | None = None
     keyword_names: tuple[str, ...] | None = None
-    limits: list[int] = field(default_factory=list)
+    limits: list[int | None] = field(default_factory=list)
+    region_depth: int = 0
+    terminated: bool = False
+    jump_exit: int | None = None
+    loops: list[_LoopContext] = field(default_factory=list)
+    exception_entries: list[_ExceptionEntry] = field(default_factory=list)
+    consumed_entries: set[int] = field(default_factory=set)
+    offset_index: dict[int, int] = field(default_factory=dict)
+    expr_start_offset: int = 0
+    at_boundary: bool = True
+
+    @property
+    def statements(self) -> list[Statement]:
+        return self.outputs[-1]
+
+    @property
+    def region_end(self) -> int | None:
+        for limit in reversed(self.limits):
+            if limit is not None:
+                return limit
+        return None
+
+    def __post_init__(self) -> None:
+        self.offset_index = {ins.offset: pos for pos, ins in enumerate(self.instructions)}
+        self.exception_entries = _parse_exception_table(self.code)
 
     # -- helpers -----------------------------------------------------
 
@@ -382,6 +475,7 @@ class _Simulator:
         self.statements.append(
             Statement(kind, text, instruction.starts_line if instruction else None, instruction.offset if instruction else 0)
         )
+        self.at_boundary = True
 
     def flush_pending(self) -> None:
         if self.pending is None:
@@ -394,6 +488,7 @@ class _Simulator:
             text = f"{' = '.join(pending.targets)} = {pending.expr.render()}"
             kind = "assignment"
         self.statements.append(Statement(kind, text, pending.line, pending.offset))
+        self.at_boundary = True
 
     def barrier(self, instruction, reason: str) -> None:
         self.flush_pending()
@@ -403,50 +498,119 @@ class _Simulator:
     # -- main loop ---------------------------------------------------
 
     def run(self) -> Reconstruction:
+        captured: list[Statement] = []
         try:
-            self.process_until(None)
+            captured = self.process_region(None).statements
         except _Barrier as exc:
+            captured = getattr(self, "partial_capture", [])
             if exc.instruction is not None and not self.stopped:
-                self.barrier(exc.instruction, exc.reason)
-        self.flush_pending()
-        residual = tuple(expr.render() for expr in self.stack if expr.kind != "null")
+                self.outputs.append(captured)
+                try:
+                    self.barrier(exc.instruction, exc.reason)
+                finally:
+                    self.outputs.pop()
+        residual = tuple(
+            expr.render() for expr in self.stack if expr.kind not in ("null", "iterator", "with_exit", "exception")
+        )
         return Reconstruction(
-            statements=tuple(self.statements),
+            statements=tuple(captured),
             unsupported=tuple(self.unsupported),
             complete=not self.unsupported and not residual,
             residual=residual,
         )
 
-    def process_until(self, target_offset: int | None) -> None:
-        if target_offset is not None:
-            self.limits.append(target_offset)
+    def process_region(
+        self, end_offset: int | None, stop_ops: frozenset[str] = frozenset()
+    ) -> _RegionResult:
+        """Capture the statements of one region into a fresh list.
+
+        The region ends at ``end_offset``, at an instruction in
+        ``stop_ops`` (left unconsumed), at a terminator (return,
+        break, continue, raise, or a jump out of the region), or at a
+        duplicated-continuation block recorded in ``skip_offsets``.
+        """
+        capture: list[Statement] = []
+        self.outputs.append(capture)
+        self.limits.append(end_offset)
+        self.region_depth += 1
+        saved_terminated, saved_jump_exit = self.terminated, self.jump_exit
+        saved_boundary = self.at_boundary
+        self.terminated, self.jump_exit = False, None
+        self.at_boundary = True
+        try:
+            while not self.stopped and not self.terminated:
+                instruction = self.current
+                if instruction is None:
+                    break
+                if end_offset is not None and instruction.offset >= end_offset:
+                    break
+                if instruction.opname in stop_ops:
+                    break
+                if instruction.offset in self.skip_offsets:
+                    # Duplicated continuation (chained comparison or
+                    # await cleanup): already reconstructed once on
+                    # the fallthrough path.
+                    self.terminated = True
+                    self.jump_exit = instruction.offset
+                    break
+                self.step()
+            self.flush_pending()
+            return _RegionResult(capture, self.terminated, self.jump_exit)
+        except _Barrier:
+            self.flush_pending()
+            if self.region_depth == 1:
+                self.partial_capture = capture
+            raise
+        finally:
+            self.outputs.pop()
+            self.limits.pop()
+            self.region_depth -= 1
+            self.terminated, self.jump_exit = saved_terminated, saved_jump_exit
+            self.at_boundary = saved_boundary
+
+    def process_until(self, target_offset: int) -> None:
+        """Step expression instructions until ``target_offset``.
+
+        Used inside expression patterns (short-circuit operands);
+        statements emitted on the way belong to the enclosing region.
+        """
+        self.limits.append(target_offset)
         try:
             while not self.stopped:
                 instruction = self.current
-                if instruction is None:
+                if instruction is None or instruction.offset >= target_offset:
                     return
-                if target_offset is not None and instruction.offset >= target_offset:
-                    return
-                if self.skip_from is not None and instruction.offset >= self.skip_from:
-                    # The compiler duplicates the continuation after a
-                    # chained comparison (and after await/yield-from
-                    # cleanup); it was already reconstructed once.
+                if instruction.offset in self.skip_offsets:
                     self.index = len(self.instructions)
                     return
                 self.step()
         finally:
-            if target_offset is not None:
-                self.limits.pop()
+            self.limits.pop()
 
     def step(self) -> None:
         instruction = self.current
-        opname = instruction.opname
-        handler = _HANDLERS.get(opname)
+        if self.at_boundary and instruction.opname not in _NOISE:
+            self.expr_start_offset = instruction.offset
+            self.at_boundary = False
+        if _consume_with_exit(self, instruction):
+            return
+        if _try_entry_at(self, instruction) is not None:
+            _parse_try(self, instruction)
+            return
+        handler = _HANDLERS.get(instruction.opname)
         if handler is None:
             self.index += 1
-            self.barrier(instruction, "control flow and statement forms land in phase 3")
+            self.barrier(instruction, _barrier_reason(instruction.opname))
             return
         handler(self, instruction)
+
+
+def _barrier_reason(opname: str) -> str:
+    if opname.startswith("MATCH_") or opname in ("GET_MATCH",):
+        return "match statements are not reconstructed yet"
+    if opname in ("GET_AITER", "GET_ANEXT", "END_ASYNC_FOR"):
+        return "async iteration is not reconstructed yet"
+    return "this instruction form is not reconstructed yet"
 
 
 class _Barrier(Exception):
@@ -610,12 +774,15 @@ def _swap(sim: _Simulator, instruction) -> None:
 
 
 def _chained_compare(sim: _Simulator, instruction) -> None:
-    """SWAP 2; COPY 2; COMPARE_OP; COPY 1; POP_JUMP_IF_FALSE L; POP_TOP ...
+    """SWAP 2; COPY 2; COMPARE_OP; then one of two continuations.
 
-    The middle operand stays on the stack for the next comparison.
-    The block at L duplicates the continuation with the false result,
-    so reconstruction stops when it reaches L: the continuation was
-    already recovered on the fallthrough path.
+    Value position: COPY 1; POP_JUMP_IF_FALSE L; POP_TOP, where L
+    duplicates the continuation with the false result. Jump context
+    (``if a < b < c``): POP_JUMP_IF_FALSE L directly, where L pops
+    the middle operand and duplicates the else branch; the final
+    comparison is left on the stack for the conditional jump that
+    follows it. Either way the middle operand stays on the stack
+    for the next comparison.
     """
     base = len(sim.stack) - 2
     left, middle = sim.stack[-2], sim.stack[-1]
@@ -626,24 +793,27 @@ def _chained_compare(sim: _Simulator, instruction) -> None:
         if len(sim.stack) == base + 2:
             sim.stack[-2:] = [sim.stack[-1]]
         compare = sim.peek(2)
-        copy = sim.peek(3)
-        jump = sim.peek(4)
-        pop = sim.peek(5)
-        if (
-            compare is None
-            or copy is None
-            or copy.opname != "COPY"
-            or copy.arg != 1
-            or jump is None
-            or jump.opname != "POP_JUMP_IF_FALSE"
-            or pop is None
-            or pop.opname != "POP_TOP"
-        ):
-            raise _Barrier(instruction, "chained comparison in a jump context lands in phase 3")
+        after = sim.peek(3)
+        if compare is None or after is None:
+            raise _Barrier(instruction, "chained comparison runs past the code object")
         operators.append(compare.argval)
-        cleanup = jump.argval
-        sim.skip_from = cleanup if sim.skip_from is None else min(sim.skip_from, cleanup)
-        sim.index += 6
+        if after.opname == "COPY" and after.arg == 1:
+            jump = sim.peek(4)
+            pop = sim.peek(5)
+            if (
+                jump is None
+                or jump.opname != "POP_JUMP_IF_FALSE"
+                or pop is None
+                or pop.opname != "POP_TOP"
+            ):
+                raise _Barrier(instruction, "chained comparison has an unexpected shape")
+            sim.skip_offsets.add(jump.argval)
+            sim.index += 6
+        elif after.opname == "POP_JUMP_IF_FALSE":
+            sim.skip_offsets.add(after.argval)
+            sim.index += 4
+        else:
+            raise _Barrier(instruction, "chained comparison has an unexpected shape")
         # Evaluate the next operand until the stack holds exactly
         # [middle, next] and a comparison (final or chained) follows.
         while not sim.stopped:
@@ -673,11 +843,16 @@ def _chained_compare(sim: _Simulator, instruction) -> None:
         if sim.stopped:
             return
 
-
 def _pop_top(sim: _Simulator, instruction) -> None:
     expr = sim.pop()
     sim.index += 1
-    if expr.kind == "null":
+    if expr.kind in ("null", "with_exit", "exception"):
+        return
+    if expr.kind == "iterator":
+        following = sim.current
+        if following is not None and following.opname == "RETURN_VALUE":
+            return  # return cleanup: the value is below the iterator
+        _emit_break(sim, instruction)
         return
     if expr.kind == "import_module":
         _flush_import(sim, instruction)
@@ -761,6 +936,7 @@ def _assign(sim: _Simulator, instruction, target: str, expr: Expr) -> None:
     if expr.kind == "binop" and expr.extra and expr.children[0].render() == target:
         augmented = expr.extra
     sim.pending = _PendingAssignment([target], expr, instruction.starts_line, instruction.offset, augmented)
+    sim.at_boundary = True
 
 
 def _delete(sim: _Simulator, instruction) -> None:
@@ -782,13 +958,14 @@ def _return(sim: _Simulator, instruction) -> None:
     else:
         expr = sim.pop()
     sim.index += 1
-    trailing_none = expr.kind == "const" and expr.value is None and sim.current is None or (
-        expr.kind == "const"
-        and expr.value is None
-        and sim.skip_from is not None
-        and sim.current is not None
-        and sim.current.offset >= sim.skip_from
+    following = sim.current
+    trailing_none = expr.kind == "const" and expr.value is None and (
+        sim.code.co_name == "<module>"
+        or following is None
+        or following.offset in sim.skip_offsets
+        or following.opname in ("PUSH_EXC_INFO", "CLEANUP_THROW")
     )
+    sim.terminated = True
     if trailing_none:
         # An implicit return and an explicit ``return None`` compile
         # identically; the trailing one is not written back.
@@ -808,6 +985,7 @@ def _raise(sim: _Simulator, instruction) -> None:
     else:
         raise _Barrier(instruction, "unknown RAISE_VARARGS form")
     sim.index += 1
+    sim.terminated = True
     sim.emit("raise", text, instruction)
 
 
@@ -1101,7 +1279,7 @@ def _await_or_yield_from(sim: _Simulator, instruction) -> None:
     sim.index = cursor + 1
     for later in sim.instructions[sim.index :]:
         if later.opname == "CLEANUP_THROW":
-            sim.skip_from = later.offset if sim.skip_from is None else min(sim.skip_from, later.offset)
+            sim.skip_offsets.add(later.offset)
             break
 
 
@@ -1110,6 +1288,1518 @@ def _return_generator(sim: _Simulator, instruction) -> None:
     following = sim.current
     if following is not None and following.opname == "POP_TOP":
         sim.index += 1
+
+
+# -- control-flow reconstruction (phase 3) ----------------------------
+#
+# Statement-level jumps delimit regions. Each construct parser
+# captures the statements of the regions its jumps delimit, then
+# emits one multi-line statement. Short continuations duplicated by
+# the compiler after a branch are recognised by identical statement
+# suffixes and emitted once, after the construct.
+
+
+def _indent_lines(statements: list[Statement]) -> list[str]:
+    if not statements:
+        return ["    pass"]
+    lines: list[str] = []
+    for statement in statements:
+        lines.extend(f"    {line}" if line else line for line in statement.text.split("\n"))
+    return lines
+
+
+def _block_text(parts: list[tuple[str, list[Statement]]]) -> str:
+    lines: list[str] = []
+    for header, body in parts:
+        lines.append(header)
+        lines.extend(_indent_lines(body))
+    return "\n".join(lines)
+
+
+def _common_suffix(first: list[Statement], second: list[Statement]) -> int:
+    count = 0
+    while (
+        count < len(first)
+        and count < len(second)
+        and first[-1 - count].text == second[-1 - count].text
+    ):
+        count += 1
+    return count
+
+
+def _is_terminator(statement: Statement) -> bool:
+    return statement.kind in ("return", "raise", "break", "continue")
+
+
+def _snapshot(sim: _Simulator):
+    return (
+        len(sim.unsupported),
+        set(sim.skip_offsets),
+        list(sim.stack),
+        [(loop.break_target, loop.break_continuation) for loop in sim.loops],
+        sim.pending,
+        sim.import_pending,
+        dict(sim.unpack_groups),
+    )
+
+
+def _restore(sim: _Simulator, snapshot) -> None:
+    unsupported_len, skip_offsets, stack, loop_state, pending, import_pending, unpack_groups = snapshot
+    del sim.unsupported[unsupported_len:]
+    sim.skip_offsets = skip_offsets
+    sim.stack = stack
+    for loop, (break_target, break_continuation) in zip(sim.loops, loop_state):
+        loop.break_target = break_target
+        loop.break_continuation = break_continuation
+    sim.pending = pending
+    sim.import_pending = import_pending
+    sim.unpack_groups = unpack_groups
+    sim.stopped = False
+
+
+def _set_index(sim: _Simulator, offset: int | None) -> None:
+    if offset is None:
+        sim.index = len(sim.instructions)
+    else:
+        sim.index = sim.offset_index.get(offset, len(sim.instructions))
+
+
+def _clean_stack(sim: _Simulator, base_depth: int) -> None:
+    del sim.stack[base_depth:]
+
+
+# Condition chains: a statement-level condition is a sequence of
+# expression segments, each ending in a conditional jump. The last
+# jump falls through to the body and targets the else branch; earlier
+# jumps target the body (``or``), the else branch (``and``), or the
+# body with inverted sense (``not`` forms). A jump to an intermediate
+# segment, as in ``(a and b) or c``, is reported as a barrier.
+
+_CONDITIONAL_JUMPS = {"POP_JUMP_IF_FALSE", "POP_JUMP_IF_TRUE", "POP_JUMP_IF_NONE", "POP_JUMP_IF_NOT_NONE"}
+
+_SEGMENT_DISQUALIFIERS = {
+    "POP_TOP",
+    "RETURN_VALUE",
+    "RETURN_CONST",
+    "DELETE_NAME",
+    "DELETE_FAST",
+    "DELETE_GLOBAL",
+    "DELETE_DEREF",
+    "DELETE_ATTR",
+    "DELETE_SUBSCR",
+    "RAISE_VARARGS",
+    "GET_ITER",
+    "GET_AITER",
+    "BEFORE_WITH",
+    "PUSH_EXC_INFO",
+    "FOR_ITER",
+    "END_FOR",
+    "POP_EXCEPT",
+    "RERAISE",
+    "IMPORT_NAME",
+    "IMPORT_FROM",
+    "JUMP_FORWARD",
+    "JUMP_BACKWARD",
+    "JUMP_BACKWARD_NO_INTERRUPT",
+    "LOAD_ASSERTION_ERROR",
+}
+
+
+def _scan_condition_segment(sim: _Simulator, start_index: int):
+    """Return the jump index if the segment is a condition segment.
+
+    A condition segment only builds one expression value and ends in
+    a conditional jump. Anything that emits a statement, starts a
+    loop/try/with, or is an ``assert`` makes it a final segment.
+    """
+    if start_index < len(sim.instructions) and sim.instructions[start_index].opname == "NOP":
+        return None
+    depth = 0
+    pos = start_index
+    while pos < len(sim.instructions):
+        instruction = sim.instructions[pos]
+        opname = instruction.opname
+        if opname in _CONDITIONAL_JUMPS:
+            following = sim.instructions[pos + 1] if pos + 1 < len(sim.instructions) else None
+            if following is not None and following.opname == "LOAD_ASSERTION_ERROR":
+                return None
+            if depth != 1:
+                return None
+            # A while loop starting here jumps back to the offset
+            # after this jump; that is a body, not a condition chain.
+            body_offset = following.offset if following else None
+            target = instruction.argval
+            back_jumps = []
+            for later_index in range(pos + 1, len(sim.instructions)):
+                later = sim.instructions[later_index]
+                if target is not None and later.offset >= target:
+                    break
+                if later.opname in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT") and later.argval == body_offset:
+                    back_jumps.append(later_index)
+            if back_jumps:
+                # A while loop starting here jumps back to the body
+                # offset; that is a body, not a condition chain,
+                # unless the re-evaluation before a backward jump
+                # is a longer condition chain ending with this
+                # segment (while a and b / while a or b).
+                chain_evidence = False
+                for later_index in back_jumps:
+                    reeval_start = later_index - (pos - start_index + 1)
+                    before = sim.instructions[reeval_start - 1] if reeval_start > 0 else None
+                    if before is not None and before.opname in (
+                        "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT"
+                    ) and before.argval == body_offset:
+                        chain_evidence = True
+                    elif (
+                        before is not None
+                        and before.opname in _CONDITIONAL_JUMPS
+                        and before.argval in (target, body_offset)
+                    ):
+                        chain_evidence = True
+                if not chain_evidence:
+                    return None
+            return pos
+        if opname in _SEGMENT_DISQUALIFIERS or opname.startswith("MATCH_"):
+            return None
+        if opname in _STORE_OPS:
+            previous = sim.instructions[pos - 1] if pos > start_index else None
+            if previous is None or previous.opname != "COPY":
+                return None
+        if opname == "COPY" and instruction.arg == 1:
+            jump = sim.instructions[pos + 1] if pos + 1 < len(sim.instructions) else None
+            pop = sim.instructions[pos + 2] if pos + 2 < len(sim.instructions) else None
+            if (
+                jump is not None
+                and jump.opname in ("POP_JUMP_IF_FALSE", "POP_JUMP_IF_TRUE")
+                and pop is not None
+                and pop.opname == "POP_TOP"
+            ):
+                # Value-position and/or inside the segment.
+                depth -= 1
+                pos += 3
+                continue
+        if any(entry.start == instruction.offset and id(entry) not in sim.consumed_entries for entry in sim.exception_entries):
+            # A try/with body starts inside the segment. The entry
+            # for an enclosing construct was already consumed.
+            handler = sim.instructions[sim.offset_index.get(entry.target, -1)] if entry.target in sim.offset_index else None
+            if handler is not None and handler.opname == "PUSH_EXC_INFO":
+                return None
+        try:
+            depth += dis.stack_effect(instruction.opcode, instruction.arg)
+        except (ValueError, IndexError):
+            return None
+        if depth < 0:
+            return None
+        pos += 1
+    return None
+
+
+def _jump_sense(instruction, expr: Expr) -> tuple[bool, Expr]:
+    """Normalise a conditional jump to (jump-when-true, condition)."""
+    if instruction.opname == "POP_JUMP_IF_TRUE":
+        return True, expr
+    if instruction.opname == "POP_JUMP_IF_FALSE":
+        return False, expr
+    if instruction.opname == "POP_JUMP_IF_NOT_NONE":
+        return False, Expr("compare", ("is",), (expr, Expr("const", None)))
+    # POP_JUMP_IF_NONE
+    return False, Expr("compare", ("is not",), (expr, Expr("const", None)))
+
+
+def _negate(expr: Expr) -> Expr:
+    if expr.kind == "unary" and expr.value == "not":
+        return expr.children[0]
+    return Expr("unary", "not", (expr,))
+
+
+def _combine_boolop(operator: str, left: Expr, right: Expr) -> Expr:
+    # De Morgan: (not a) or (not b) is not (a and b), and dually.
+    if (
+        left.kind == "unary"
+        and left.value == "not"
+        and right.kind == "unary"
+        and right.value == "not"
+    ):
+        inner = "and" if operator == "or" else "or"
+        return Expr("unary", "not", (_combine_boolop(inner, left.children[0], right.children[0]),))
+    operands: list[Expr] = []
+    for side in (left, right):
+        if side.kind == "boolop" and side.value == operator:
+            operands.extend(side.children)
+        else:
+            operands.append(side)
+    return Expr("boolop", operator, tuple(operands))
+
+
+@dataclass
+class _Condition:
+    expr: Expr
+    body_offset: int
+    else_offset: int
+    start_offset: int
+    inverted: bool = False
+    raw_expr: Expr | None = None
+
+
+def _parse_condition(sim: _Simulator, first_expr: Expr, first_jump) -> _Condition:
+    """Consume a condition chain; index ends at the body offset."""
+    start_offset = getattr(sim, "expr_start_offset", first_jump.offset)
+    jumps = [first_jump]
+    exprs = [first_expr]
+    # Pre-scan the chain so an unsupported boolean circuit is a
+    # barrier before any of its segments are consumed.
+    pos = sim.index + 1
+    while True:
+        segment_jump = _scan_condition_segment(sim, pos)
+        if segment_jump is None:
+            break
+        candidate = sim.instructions[segment_jump]
+        # A nested if/while condition segment jumps to its own
+        # else/exit, not to this chain's body or else. Only include
+        # segments whose target aligns with a target already seen,
+        # or whose fallthrough is a target already seen (or).
+        known_targets = {jump.argval for jump in jumps}
+        fallthrough = (
+            sim.instructions[segment_jump + 1].offset
+            if segment_jump + 1 < len(sim.instructions)
+            else None
+        )
+        if candidate.argval not in known_targets and fallthrough not in known_targets:
+            # First segment of an and/or chain: its target is the
+            # else branch, which the first jump also targets, or
+            # the first jump targets the body (its fallthrough).
+            # a and (b or c): b jumps to the body, which is only
+            # known once the following segment (c) is seen jumping
+            # to the else branch.
+            lookahead = _scan_condition_segment(sim, segment_jump + 1)
+            lookahead_jump = sim.instructions[lookahead] if lookahead is not None else None
+            lookahead_fallthrough = (
+                sim.instructions[lookahead + 1].offset
+                if lookahead is not None and lookahead + 1 < len(sim.instructions)
+                else None
+            )
+            if not (
+                lookahead_jump is not None
+                and (
+                    lookahead_jump.argval in known_targets
+                    or lookahead_fallthrough == candidate.argval
+                )
+            ):
+                break
+        jumps.append(candidate)
+        pos = segment_jump + 1
+    senses = []
+    for jump, expr in zip(jumps, exprs + [None] * (len(jumps) - 1)):
+        senses.append(_jump_sense(jump, expr if expr is not None else Expr("name", "?"))[0])
+
+    def combine(index: int, built: list[Expr]):
+        """Return (expr, body_offset, else_offset) or None."""
+        jump = jumps[index]
+        sense = senses[index]
+        target = jump.argval
+        fallthrough = sim.instructions[sim.offset_index[jump.offset] + 1].offset
+        if index == len(jumps) - 1:
+            expr = built[index] if not sense else _negate(built[index])
+            return expr, fallthrough, target
+        rest = combine(index + 1, built)
+        if rest is None:
+            return None
+        rest_expr, body_offset, else_offset = rest
+        if not sense and target == else_offset:
+            return _combine_boolop("and", built[index], rest_expr), body_offset, else_offset
+        if sense and target == body_offset:
+            return _combine_boolop("or", built[index], rest_expr), body_offset, else_offset
+        if not sense and target == body_offset:
+            return _combine_boolop("or", _negate(built[index]), rest_expr), body_offset, else_offset
+        if sense and target == else_offset:
+            return _combine_boolop("and", _negate(built[index]), rest_expr), body_offset, else_offset
+        return None
+
+    placeholders = [first_expr] + [Expr("name", "?")] * (len(jumps) - 1)
+    if combine(0, placeholders) is None:
+        raise _Barrier(first_jump, "compound condition with an intermediate jump is not reconstructed yet")
+    # Evaluate the remaining segments for real.
+    sim.index += 1
+    for jump in jumps[1:]:
+        while sim.current is not None and sim.current.offset < jump.offset:
+            sim.step()
+            if sim.stopped:
+                raise _Barrier(jump, "condition segment could not be reconstructed")
+        exprs.append(sim.pop())
+        sim.index += 1  # consume the jump
+    built = [_jump_sense(jump, expr)[1] for jump, expr in zip(jumps, exprs)]
+    expr, body_offset, else_offset = combine(0, built)
+    inverted = len(jumps) == 1 and senses[0]
+    return _Condition(
+        expr, body_offset, else_offset, start_offset,
+        inverted=inverted, raw_expr=built[0] if inverted else None,
+    )
+
+
+def _scan_expression_segment(sim: _Simulator, start_offset: int, limit_offset: int):
+    """Scan an expression-only segment ending in JUMP_FORWARD.
+
+    Returns (merge_offset, jump_offset) or None.
+    """
+    depth = 0
+    pos = sim.offset_index.get(start_offset)
+    if pos is None:
+        return None
+    while pos < len(sim.instructions):
+        instruction = sim.instructions[pos]
+        if instruction.offset >= limit_offset:
+            return None
+        if instruction.opname == "JUMP_FORWARD":
+            if depth == 1 and instruction.argval > limit_offset:
+                return instruction.argval, instruction.offset
+            return None
+        if instruction.opname in _SEGMENT_DISQUALIFIERS or instruction.opname in _CONDITIONAL_JUMPS:
+            # A conditional jump may be a nested conditional
+            # expression or a short-circuit operator; both are
+            # handled by stepping, but then the merge is not
+            # statically known here.
+            if instruction.opname == "COPY":
+                pass
+            return None
+        if instruction.opname == "COPY" and instruction.arg == 1:
+            jump = sim.instructions[pos + 1] if pos + 1 < len(sim.instructions) else None
+            pop = sim.instructions[pos + 2] if pos + 2 < len(sim.instructions) else None
+            if (
+                jump is not None
+                and jump.opname in ("POP_JUMP_IF_FALSE", "POP_JUMP_IF_TRUE")
+                and pop is not None
+                and pop.opname == "POP_TOP"
+            ):
+                depth -= 1
+                pos += 3
+                continue
+        try:
+            depth += dis.stack_effect(instruction.opcode, instruction.arg)
+        except (ValueError, IndexError):
+            return None
+        if depth < 0:
+            return None
+        pos += 1
+    return None
+
+
+def _emit_break(sim: _Simulator, instruction) -> None:
+    if not sim.loops:
+        raise _Barrier(instruction, "break outside a reconstructed loop")
+    loop = sim.loops[-1]
+    sim.emit("break", "break", instruction)
+    sim.terminated = True
+    following = sim.current
+    if (
+        following is not None
+        and following.opname == "JUMP_FORWARD"
+        and following.argval >= loop.exit_offset
+    ):
+        loop.break_target = following.argval
+        sim.index += 1
+        return
+    # Duplicated continuation: capture it with this loop popped, so
+    # break/continue inside it bind to an outer loop.
+    region_end = sim.region_end
+    if region_end is not None and sim.current is not None and sim.current.offset >= region_end:
+        # Handler excursion: the duplicated continuation lies past
+        # the enclosing region end.
+        region_end = None
+    sim.loops.pop()
+    try:
+        capture = sim.process_region(region_end)
+    finally:
+        sim.loops.append(loop)
+    loop.break_continuation = capture.statements
+    sim.terminated = True
+
+
+def _finish_loop(
+    sim: _Simulator,
+    header: str,
+    body: list[Statement],
+    else_offset: int,
+    loop: _LoopContext,
+    instruction,
+    base_depth: int,
+) -> None:
+    """Emit a loop, resolving its else branch and continuation."""
+    _clean_stack(sim, base_depth)
+    region_end = sim.region_end
+    else_statements: list[Statement] = []
+    continuation: list[Statement] = []
+    if loop.break_target is not None:
+        _set_index(sim, else_offset)
+        else_statements = sim.process_region(loop.break_target).statements
+        _set_index(sim, loop.break_target)
+    elif loop.break_continuation is not None:
+        _set_index(sim, else_offset)
+        captured = sim.process_region(region_end).statements
+        tail = loop.break_continuation
+        if tail and len(captured) >= len(tail) and [s.text for s in captured[-len(tail) :]] == [s.text for s in tail]:
+            else_statements = captured[: -len(tail)]
+            continuation = tail
+        else:
+            else_statements = captured
+            continuation = tail
+        if region_end is not None:
+            _set_index(sim, region_end)
+        else:
+            sim.index = len(sim.instructions)
+    else:
+        _set_index(sim, else_offset)
+    parts = [(header, body)]
+    if else_statements:
+        parts.append(("else:", else_statements))
+    sim.emit(loop.kind, _block_text(parts), instruction)
+    for statement in continuation:
+        sim.statements.append(statement)
+    if continuation and _is_terminator(continuation[-1]):
+        sim.terminated = True
+    elif region_end is not None and sim.current is not None and sim.current.offset >= region_end:
+        sim.terminated = True
+        sim.jump_exit = region_end
+
+
+def _conditional_jump(sim: _Simulator, instruction) -> None:
+    sim.flush_pending()
+    base_depth = len(sim.stack) - 1
+    expr = sim.pop()
+    following = sim.peek(1)
+    if (
+        instruction.opname == "POP_JUMP_IF_TRUE"
+        and following is not None
+        and following.opname == "LOAD_ASSERTION_ERROR"
+    ):
+        _parse_assert(sim, instruction, expr)
+        return
+    condition = _parse_condition(sim, expr, instruction)
+    # Conditional expression: both branches only build a value and
+    # the true branch jumps over the else branch to a merge point.
+    scanned = _scan_expression_segment(sim, condition.body_offset, condition.else_offset)
+    if scanned is not None:
+        merge_offset, jump_offset = scanned
+        _set_index(sim, condition.body_offset)
+        while sim.current is not None and sim.current.offset < jump_offset:
+            sim.step()
+        true_expr = sim.pop()
+        sim.index += 1  # JUMP_FORWARD to the merge point
+        _set_index(sim, condition.else_offset)
+        while sim.current is not None and sim.current.offset < merge_offset:
+            sim.step()
+            if sim.stopped:
+                return
+        if len(sim.stack) != base_depth + 1:
+            raise _Barrier(instruction, "conditional expression branches left an unexpected stack")
+        false_expr = sim.pop()
+        sim.stack.append(Expr("ifexp", children=(true_expr, condition.expr, false_expr)))
+        _set_index(sim, merge_offset)
+        return
+    if len(sim.stack) != base_depth:
+        raise _Barrier(
+            instruction,
+            "conditional expression without a merge jump is not reconstructed yet",
+        )
+    # While loop: a backward jump to the body start, immediately
+    # preceded by a re-evaluation of the same condition.
+    while_body_end = _while_body_end(sim, condition)
+    if while_body_end is not None:
+        _parse_while(sim, instruction, condition, while_body_end, base_depth)
+        return
+    if condition.inverted and _parse_inverted_if(sim, instruction, condition, base_depth):
+        return
+    _parse_if(sim, instruction, condition, base_depth)
+
+
+def _parse_assert(sim: _Simulator, instruction, expr: Expr) -> None:
+    target = instruction.argval
+    sim.index += 2  # the jump and LOAD_ASSERTION_ERROR
+    message = None
+    if sim.current is not None and sim.current.opname != "RAISE_VARARGS":
+        base_depth = len(sim.stack)
+        while sim.current is not None and not (
+            sim.current.opname == "CALL"
+            and sim.peek(1) is not None
+            and sim.peek(1).opname == "RAISE_VARARGS"
+        ):
+            sim.step()
+        if len(sim.stack) != base_depth + 1:
+            raise _Barrier(instruction, "assert message left an unexpected stack")
+        message = sim.pop()
+        sim.index += 1  # CALL AssertionError(message)
+    sim.index += 1  # RAISE_VARARGS
+    text = f"assert {expr.render()}"
+    if message is not None:
+        text += f", {message.render()}"
+    sim.emit("assert", text, instruction)
+    _set_index(sim, target)
+
+
+def _while_body_end(sim: _Simulator, condition: _Condition) -> int | None:
+    """Offset where the while body ends, if this is a while loop."""
+    if condition.else_offset <= condition.body_offset:
+        return None
+    body_index = sim.offset_index.get(condition.body_offset)
+    else_index = sim.offset_index.get(condition.else_offset)
+    if body_index is None or else_index is None:
+        return None
+    start_index = sim.offset_index.get(condition.start_offset, body_index)
+    condition_sequence = [
+        (ins.opname, ins.arg if ins.opname not in _CONDITIONAL_JUMPS else None)
+        for ins in sim.instructions[start_index:body_index]
+    ]
+    if not condition_sequence:
+        return None
+    for pos in range(else_index - 1, body_index - 1, -1):
+        instruction = sim.instructions[pos]
+        if instruction.opname not in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT"):
+            continue
+        body_instruction = sim.instructions[body_index]
+        jump_targets = {condition.body_offset}
+        if body_instruction.opname == "JUMP_FORWARD":
+            jump_targets.add(body_instruction.argval)
+        if instruction.argval not in jump_targets:
+            continue
+        reeval_start = pos - len(condition_sequence)
+        if reeval_start < body_index:
+            continue
+        sequence = [
+            (ins.opname, ins.arg if ins.opname not in _CONDITIONAL_JUMPS else None)
+            for ins in sim.instructions[reeval_start:pos]
+        ]
+        if sequence == condition_sequence:
+            return sim.instructions[reeval_start].offset
+    # The re-evaluation of an or-condition is compiled in a
+    # transformed shape; fall back to the while line: re-evaluation
+    # instructions carry it, body statements do not.
+    condition_line = sim.instructions[start_index].starts_line
+    if condition_line is None:
+        return None
+    for pos in range(else_index - 1, body_index - 1, -1):
+        instruction = sim.instructions[pos]
+        if instruction.opname not in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT"):
+            continue
+        body_instruction = sim.instructions[body_index]
+        jump_targets = {condition.body_offset}
+        if body_instruction.opname == "JUMP_FORWARD":
+            jump_targets.add(body_instruction.argval)
+        if instruction.argval not in jump_targets:
+            continue
+        start = pos - 1
+        while start >= body_index:
+            candidate = sim.instructions[start]
+            if candidate.starts_line not in (condition_line, None):
+                break
+            if candidate.opname in _STORE_OPS or candidate.opname in (
+                "POP_TOP", "RETURN_VALUE", "RETURN_CONST",
+                "DELETE_NAME", "DELETE_FAST",
+            ):
+                break
+            start -= 1
+        reeval = sim.instructions[start + 1 : pos]
+        if any(
+            ins.opname in _CONDITIONAL_JUMPS and ins.argval == condition.else_offset
+            for ins in reeval
+        ):
+            return sim.instructions[start + 1].offset
+    return None
+
+
+def _parse_while(sim, instruction, condition: _Condition, body_end: int, base_depth: int) -> None:
+    loop = _LoopContext(
+        kind="while",
+        body_depth=sim.region_depth + 1,
+        continue_targets=(condition.start_offset, condition.body_offset),
+        exit_offset=condition.else_offset,
+    )
+    sim.loops.append(loop)
+    try:
+        body = sim.process_region(body_end)
+    finally:
+        sim.loops.pop()
+    statements = body.statements
+    if body.jump_exit is not None and body.jump_exit >= condition.else_offset and not (
+        statements and statements[-1].kind == "break"
+    ):
+        statements = statements + [Statement("break", "break", instruction.starts_line, instruction.offset)]
+        if loop.break_target is None and loop.break_continuation is None:
+            loop.break_target = body.jump_exit
+    header = f"while {condition.expr.render()}:"
+    _finish_loop(sim, header, statements, condition.else_offset, loop, instruction, base_depth)
+
+
+def _parse_inverted_if(sim, instruction, condition: _Condition, base_depth: int) -> bool:
+    """``if cond: <terminator>`` compiled with the jump inverted.
+
+    The compiler jumps over the fallthrough rest to a break, return
+    or continue block. When the target block is a single terminator,
+    render the direct form and treat the fallthrough as the
+    continuation after the if.
+    """
+    region_end = sim.region_end
+    snapshot = _snapshot(sim)
+    _set_index(sim, condition.else_offset)
+    target = sim.process_region(region_end)
+    target_end = sim.current.offset if sim.current else None
+    if len(target.statements) != 1 or not _is_terminator(target.statements[0]):
+        _restore(sim, snapshot)
+        _set_index(sim, condition.body_offset)
+        return False
+    sim.stack = list(snapshot[2])
+    _set_index(sim, condition.body_offset)
+    fallthrough = sim.process_region(condition.else_offset)
+    _clean_stack(sim, base_depth)
+    continuation = list(fallthrough.statements)
+    if (
+        continuation
+        and continuation[-1].kind == "continue"
+        and sim.loops
+        and fallthrough.jump_exit in sim.loops[-1].continue_targets
+    ):
+        continuation.pop()
+    header = f"if {condition.raw_expr.render()}:"
+    sim.emit("if", _block_text([(header, target.statements)]), instruction)
+    for statement in continuation:
+        sim.statements.append(statement)
+    if fallthrough.jump_exit is not None and fallthrough.jump_exit > condition.else_offset:
+        resume = fallthrough.jump_exit
+    else:
+        resume = target_end
+    if resume is not None:
+        _set_index(sim, resume)
+    if continuation and _is_terminator(continuation[-1]):
+        sim.terminated = True
+    elif region_end is not None and (resume is None or resume >= region_end):
+        sim.terminated = True
+        sim.jump_exit = region_end
+    elif fallthrough.terminated and fallthrough.jump_exit is not None and fallthrough.jump_exit <= condition.else_offset:
+        sim.terminated = True
+        sim.jump_exit = fallthrough.jump_exit
+    return True
+
+
+def _parse_if(sim, instruction, condition: _Condition, base_depth: int) -> None:
+    region_end = sim.region_end
+    body = sim.process_region(condition.else_offset)
+    _clean_stack(sim, base_depth)
+    header = f"if {condition.expr.render()}:"
+    if body.jump_exit is not None and body.jump_exit > condition.else_offset:
+        merge = body.jump_exit
+        _set_index(sim, condition.else_offset)
+        else_statements = sim.process_region(merge).statements
+        _clean_stack(sim, base_depth)
+        _emit_if(sim, instruction, header, body.statements, else_statements)
+        _set_index(sim, merge)
+        if region_end is not None and merge >= region_end:
+            sim.terminated = True
+            sim.jump_exit = merge
+        return
+    if body.terminated:
+        # Either an else branch followed by a duplicated
+        # continuation, or simply the continuation. Capture it
+        # speculatively; identical suffixes decide.
+        snapshot = _snapshot(sim)
+        _set_index(sim, condition.else_offset)
+        captured = sim.process_region(region_end).statements
+        _clean_stack(sim, base_depth)
+        suffix = _common_suffix(body.statements, captured)
+        if suffix and all(
+            statement.kind in ("break", "continue") for statement in captured[-suffix:]
+        ):
+            suffix = 0
+        if suffix:
+            body_statements = body.statements[:-suffix]
+            else_statements = captured[:-suffix]
+            continuation = captured[-suffix:]
+            _emit_if(sim, instruction, header, body_statements, else_statements)
+            for statement in continuation:
+                sim.statements.append(statement)
+            if region_end is not None:
+                _set_index(sim, region_end)
+            if continuation and _is_terminator(continuation[-1]):
+                sim.terminated = True
+            elif region_end is not None:
+                sim.terminated = True
+                sim.jump_exit = region_end
+            return
+        # Both branches ending in an implicit return (module level,
+        # or a duplicated trailing return) means the captured
+        # region really is the else branch, not the continuation:
+        # treating it as continuation would run it on both paths.
+        body_last = sim.instructions[sim.offset_index[condition.else_offset] - 1]
+        else_last_index = sim.index - 1
+        else_last = sim.instructions[else_last_index] if else_last_index >= 0 else None
+        if (
+            body_last.opname in ("RETURN_CONST", "RETURN_VALUE")
+            and else_last is not None
+            and else_last.opname in ("RETURN_CONST", "RETURN_VALUE")
+            and not (body.statements and _is_terminator(body.statements[-1]))
+        ):
+            _emit_if(sim, instruction, header, body.statements, captured)
+            if region_end is not None:
+                _set_index(sim, region_end)
+            sim.terminated = True
+            sim.jump_exit = region_end
+            return
+        _restore(sim, snapshot)
+        _emit_if(sim, instruction, header, body.statements, [])
+        _set_index(sim, condition.else_offset)
+        return
+    _emit_if(sim, instruction, header, body.statements, [])
+    _set_index(sim, condition.else_offset)
+
+
+def _emit_if(sim, instruction, header, body, else_statements) -> None:
+    if else_statements and len(else_statements) == 1 and else_statements[0].kind == "if":
+        nested = else_statements[0].text.split("\n")
+        lines = [header, *_indent_lines(body), "el" + nested[0], *nested[1:]]
+        sim.emit("if", "\n".join(lines), instruction)
+        return
+    parts = [(header, body)]
+    if else_statements:
+        parts.append(("else:", else_statements))
+    sim.emit("if", _block_text(parts), instruction)
+
+
+def _jump_forward(sim: _Simulator, instruction) -> None:
+    target = instruction.argval
+    sim.index += 1
+    if sim.loops:
+        loop = sim.loops[-1]
+        if target >= loop.exit_offset and sim.region_depth > loop.body_depth:
+            # Break with a jump to the merge point after the loop.
+            sim.emit("break", "break", instruction)
+            loop.break_target = target
+            sim.terminated = True
+            return
+    region_end = sim.region_end
+    if region_end is not None and target >= region_end:
+        sim.terminated = True
+        sim.jump_exit = target
+        return
+    # Jump to a merge point inside the region (chained comparisons,
+    # conditional expressions already handled, short branches).
+    _set_index(sim, target)
+
+
+def _jump_backward(sim: _Simulator, instruction) -> None:
+    target = instruction.argval
+    sim.index += 1
+    if sim.loops:
+        loop = sim.loops[-1]
+        if target in loop.continue_targets:
+            if sim.region_depth > loop.body_depth:
+                sim.emit("continue", "continue", instruction)
+            # At body depth this is the loop-back jump itself, or an
+            # explicit continue as the last body statement; either
+            # way the body region ends here.
+            sim.terminated = True
+            sim.jump_exit = target
+            return
+    raise _Barrier(instruction, "backward jump outside a reconstructed loop")
+
+
+def _get_iter(sim: _Simulator, instruction) -> None:
+    iterable = sim.pop()
+    sim.stack.append(Expr("iterator", children=(iterable,)))
+    sim.index += 1
+
+
+def _for_iter(sim: _Simulator, instruction) -> None:
+    if not sim.stack or sim.stack[-1].kind != "iterator":
+        raise _Barrier(instruction, "FOR_ITER without an iterator")
+    _parse_for(sim, instruction)
+
+
+def _parse_for_target(sim: _Simulator, instruction) -> str:
+    """Consume the target store after FOR_ITER; return its text."""
+    sim.stack.append(Expr("name", "<item>"))
+    outputs_before = len(sim.outputs)
+    capture: list[Statement] = []
+    sim.outputs.append(capture)
+    try:
+        while True:
+            current = sim.current
+            if current is None:
+                raise _Barrier(instruction, "for loop target runs past the code object")
+            if capture and sim.pending is None:
+                break
+            if current.opname in ("UNPACK_SEQUENCE", "UNPACK_EX") or current.opname in _STORE_OPS or (
+                capture == [] and current.opname.startswith("LOAD_")
+            ):
+                sim.step()
+                sim.flush_pending()
+                if capture:
+                    break
+                continue
+            break
+    finally:
+        sim.outputs.pop()
+    if len(capture) != 1 or not capture[0].text.endswith(" = <item>"):
+        raise _Barrier(instruction, "for loop target form is not reconstructed yet")
+    return capture[0].text[: -len(" = <item>")]
+
+
+def _parse_for(sim: _Simulator, instruction) -> None:
+    sim.flush_pending()
+    iterator = sim.stack[-1]
+    iterable = iterator.children[0]
+    end_for_offset = instruction.argval
+    base_depth = len(sim.stack) - 1
+    sim.index += 1
+    target = _parse_for_target(sim, instruction)
+    loop = _LoopContext(
+        kind="for",
+        body_depth=sim.region_depth + 1,
+        continue_targets=(instruction.offset,),
+        exit_offset=end_for_offset + 2,
+    )
+    sim.loops.append(loop)
+    try:
+        body = sim.process_region(end_for_offset)
+    finally:
+        sim.loops.pop()
+    header = f"for {target} in {iterable.render()}:"
+    _finish_loop(sim, header, body.statements, end_for_offset + 2, loop, instruction, base_depth)
+
+
+def _end_for(sim: _Simulator, instruction) -> None:
+    if sim.stack and sim.stack[-1].kind == "iterator":
+        sim.stack.pop()
+    sim.index += 1
+    sim.terminated = True
+    sim.jump_exit = instruction.offset
+
+
+def _nop(sim: _Simulator, instruction) -> None:
+    # while True: a jump-target NOP whose body jumps back to it.
+    following = sim.peek(1)
+    try_starts_next = following is not None and any(
+        entry.start == following.offset and id(entry) not in sim.consumed_entries
+        for entry in sim.exception_entries
+    )
+    if following is not None and following.is_jump_target and not try_starts_next:
+        region_end = sim.region_end
+        back_jumps = [
+            ins
+            for ins in sim.instructions[sim.index + 1 :]
+            if ins.opname in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
+            and ins.argval in (instruction.offset, following.offset)
+            and (region_end is None or ins.offset < region_end)
+        ]
+        already_loop = any(
+            instruction.offset in loop.continue_targets or following.offset in loop.continue_targets
+            for loop in sim.loops
+        )
+        if back_jumps and not already_loop:
+            _parse_while_true(sim, instruction, back_jumps[-1])
+            return
+    # Break in a while loop: NOP followed by the duplicated
+    # continuation, which also appears after the loop exit.
+    if sim.loops and sim.loops[-1].kind == "while":
+        loop = sim.loops[-1]
+        region_end = sim.region_end
+        if (
+            following is not None
+            and region_end is not None
+            and following.offset < region_end
+            and _matches_after_loop(sim, following.offset, region_end, loop.exit_offset)
+        ):
+            sim.index += 1
+            _emit_break(sim, instruction)
+            return
+    sim.index += 1
+
+
+def _matches_after_loop(sim, start_offset: int, end_offset: int, exit_offset: int) -> bool:
+    sequence = [
+        (ins.opname, ins.arg)
+        for ins in sim.instructions
+        if start_offset <= ins.offset < end_offset
+    ]
+    if not sequence:
+        return False
+    tail = [(ins.opname, ins.arg) for ins in sim.instructions if ins.offset >= exit_offset]
+    return any(tail[pos : pos + len(sequence)] == sequence for pos in range(len(tail) - len(sequence) + 1))
+
+
+def _parse_while_true(sim, instruction, last_back_jump) -> None:
+    base_depth = len(sim.stack)
+    body_start = sim.peek(1).offset
+    # The body ends at the final backward jump, unless it always
+    # leaves through break/return, in which case it runs to the
+    # enclosing region end and the break capture resolves the rest.
+    region_end = sim.region_end
+    body_end = last_back_jump.offset if last_back_jump.argval == body_start else region_end
+    loop = _LoopContext(
+        kind="while",
+        body_depth=sim.region_depth + 1,
+        continue_targets=(instruction.offset, body_start),
+        exit_offset=body_end if body_end is not None else (region_end or body_start),
+    )
+    sim.index += 1
+    sim.loops.append(loop)
+    try:
+        body = sim.process_region(body_end)
+    finally:
+        sim.loops.pop()
+    else_offset = (last_back_jump.offset + 2) if body_end == last_back_jump.offset else (region_end or body_start)
+    loop.exit_offset = else_offset
+    _finish_loop(sim, "while True:", body.statements, else_offset, loop, instruction, base_depth)
+
+
+def _consume_with_exit(sim: _Simulator, instruction, force: bool = False) -> bool:
+    """Consume an inline ``__exit__(None, None, None)`` sequence."""
+    if instruction.opname != "LOAD_CONST" or instruction.argval is not None:
+        return False
+    if not force and not any(expr.kind == "with_exit" for expr in sim.stack):
+        return False
+    pattern = ["LOAD_CONST", "LOAD_CONST", "CALL", "POP_TOP"]
+    for ahead, opname in enumerate(pattern, start=1):
+        following = sim.peek(ahead)
+        if following is None or following.opname != opname:
+            return False
+        if opname == "LOAD_CONST" and following.argval is not None:
+            return False
+    if sim.peek(3).arg != 2:
+        return False
+    # The exit method is the callable; a return value may sit above
+    # it after a SWAP. Remove the marker, keep everything else.
+    for pos in range(len(sim.stack) - 1, -1, -1):
+        if sim.stack[pos].kind == "with_exit":
+            del sim.stack[pos]
+            break
+    sim.index += 5
+    return True
+
+
+def _before_with(sim: _Simulator, instruction) -> None:
+    sim.flush_pending()
+    items: list[tuple[Expr, str | None]] = []
+    base_depth = len(sim.stack) - 1
+    while True:
+        manager = sim.pop()
+        sim.index += 1  # BEFORE_WITH
+        sim.stack.append(Expr("with_exit", children=(manager,)))
+        target = None
+        current = sim.current
+        if current is not None and current.opname == "POP_TOP":
+            sim.index += 1
+        elif current is not None and (current.opname in _STORE_OPS or current.opname.startswith("UNPACK")):
+            # Reuse the assignment capture with a placeholder value.
+            sim.stack.append(Expr("name", "<item>"))
+            capture: list[Statement] = []
+            sim.outputs.append(capture)
+            try:
+                while not capture:
+                    sim.step()
+                    sim.flush_pending()
+            finally:
+                sim.outputs.pop()
+            if len(capture) != 1 or not capture[0].text.endswith(" = <item>"):
+                raise _Barrier(instruction, "with target form is not reconstructed yet")
+            target = capture[0].text[: -len(" = <item>")]
+        else:
+            raise _Barrier(instruction, "with target form is not reconstructed yet")
+        items.append((manager, target))
+        # Another with item follows if the next segment only builds
+        # a manager value and ends in BEFORE_WITH.
+        if _scan_with_item(sim):
+            while sim.current is not None and sim.current.opname != "BEFORE_WITH":
+                sim.step()
+            continue
+        break
+    # Body region: the exception entry covering the body points at
+    # the WITH_EXCEPT_START handler.
+    body_start = sim.current.offset if sim.current else 0
+    entry = None
+    for candidate in sim.exception_entries:
+        if candidate.start <= body_start <= candidate.end and candidate.target in sim.offset_index:
+            handler = sim.instructions[sim.offset_index[candidate.target]]
+            following = sim.instructions[sim.offset_index[candidate.target] + 1]
+            if handler.opname == "PUSH_EXC_INFO" and following.opname == "WITH_EXCEPT_START":
+                if entry is None or candidate.start > entry.start:
+                    entry = candidate
+    if entry is None:
+        raise _Barrier(instruction, "with body has no exception-table entry")
+    body_end = entry.end
+    for candidate in sim.exception_entries:
+        if candidate.target == entry.target and candidate.start < entry.target:
+            sim.consumed_entries.add(id(candidate))
+            body_end = max(body_end, candidate.end)
+    body = sim.process_region(body_end)
+    statements = list(body.statements)
+    # Consume the inline exit sequence(s), then a return that was
+    # waiting below them belongs inside the with body.
+    while sim.current is not None:
+        if _consume_with_exit(sim, sim.current, force=True):
+            continue
+        if sim.current.opname == "SWAP" and sim.current.arg == 2 and len(sim.stack) >= 2:
+            following = sim.peek(1)
+            if following is not None and following.opname == "LOAD_CONST" and following.argval is None:
+                sim.stack[-1], sim.stack[-2] = sim.stack[-2], sim.stack[-1]
+                sim.index += 1
+                continue
+        break
+    if (
+        sim.current is not None
+        and sim.current.opname in ("RETURN_VALUE", "RETURN_CONST")
+        and not (statements and statements[-1].kind == "return")
+    ):
+        capture: list[Statement] = []
+        sim.outputs.append(capture)
+        try:
+            sim.step()
+        finally:
+            sim.outputs.pop()
+        statements.extend(capture)
+        sim.terminated = True
+    _clean_stack(sim, base_depth)
+    header_items = ", ".join(
+        manager.render() if target is None else f"{manager.render()} as {target}"
+        for manager, target in items
+    )
+    sim.emit("with", _block_text([(f"with {header_items}:", statements)]), instruction)
+    region_end = sim.region_end
+    if region_end is not None and sim.current is not None and sim.current.offset >= region_end:
+        sim.terminated = True
+        sim.jump_exit = region_end
+
+
+def _scan_with_item(sim: _Simulator) -> bool:
+    depth = 0
+    pos = sim.index
+    while pos < len(sim.instructions):
+        instruction = sim.instructions[pos]
+        if instruction.opname == "BEFORE_WITH":
+            return depth == 1
+        if instruction.opname in _SEGMENT_DISQUALIFIERS or instruction.opname in _CONDITIONAL_JUMPS:
+            return False
+        try:
+            depth += dis.stack_effect(instruction.opcode, instruction.arg)
+        except (ValueError, IndexError):
+            return False
+        if depth < 0:
+            return False
+        pos += 1
+    return False
+
+
+# try/except/else/finally, from the exception table. The entry that
+# starts at the current instruction points at the handler block;
+# the normal path (body, then else/finally/continuation) is laid out
+# before the handler, and handler bodies jump back to the merge
+# point or duplicate the continuation.
+
+
+def _try_entry_at(sim: _Simulator, instruction):
+    for entry in sim.exception_entries:
+        if entry.start != instruction.offset or id(entry) in sim.consumed_entries:
+            continue
+        if entry.target not in sim.offset_index:
+            continue
+        handler = sim.instructions[sim.offset_index[entry.target]]
+        if handler.opname != "PUSH_EXC_INFO":
+            continue
+        following_index = sim.offset_index[entry.target] + 1
+        following = sim.instructions[following_index] if following_index < len(sim.instructions) else None
+        if following is not None and following.opname == "WITH_EXCEPT_START":
+            continue
+        return entry
+    return None
+
+
+def _handler_kind(sim: _Simulator, entry: _ExceptionEntry) -> str:
+    """'except' if the handler checks exception types, else 'finally'."""
+    pos = sim.offset_index[entry.target] + 1
+    # Bare except: POP_TOP of the exception, then the body.
+    # Typed except: type expression, CHECK_EXC_MATCH, jump.
+    # Finally: the finally body, then RERAISE.
+    depth = 0
+    while pos < len(sim.instructions):
+        instruction = sim.instructions[pos]
+        if instruction.opname == "CHECK_EXC_MATCH":
+            return "except"
+        if instruction.opname == "RERAISE":
+            return "finally"
+        if instruction.opname == "POP_TOP" and depth == 0:
+            return "except"
+        if instruction.opname in ("POP_EXCEPT", "PUSH_EXC_INFO"):
+            return "finally"
+        try:
+            depth += dis.stack_effect(instruction.opcode, instruction.arg)
+        except (ValueError, IndexError):
+            return "finally"
+        pos += 1
+    return "finally"
+
+
+def _parse_try(sim: _Simulator, instruction) -> None:
+    sim.flush_pending()
+    entry = _try_entry_at(sim, instruction)
+    base_depth = len(sim.stack)
+    region_end = sim.region_end
+    sim.consumed_entries.add(id(entry))
+    # Body: up to the protected region end, plus trailing completion
+    # instructions (store/pop/return) that cannot raise and are
+    # therefore outside the protected range.
+    body = sim.process_region(entry.end)
+    statements = list(body.statements)
+    while (
+        not body.terminated
+        and sim.current is not None
+        and (region_end is None or sim.current.offset < region_end)
+        and sim.current.offset < entry.target
+        and sim.current.opname in _STORE_OPS | {"POP_TOP", "RETURN_VALUE", "RETURN_CONST"}
+        and len(sim.stack) > base_depth
+    ):
+        capture: list[Statement] = []
+        sim.outputs.append(capture)
+        try:
+            sim.step()
+            sim.flush_pending()
+        finally:
+            sim.outputs.pop()
+        statements.extend(capture)
+        if sim.terminated:
+            body = _RegionResult(statements, True, sim.jump_exit)
+            sim.terminated = False
+            break
+    normal_start = sim.current.offset if sim.current else entry.target
+    pending_return = False
+    if len(sim.stack) > base_depth and sim.stack[-1].kind not in ("iterator", "with_exit", "exception", "null"):
+        # A return value waiting below the inline finally block.
+        value = sim.pop()
+        statements.append(
+            Statement("return", f"return {value.render()}", instruction.starts_line, instruction.offset)
+        )
+        sim.stack.append(Expr("const", None))
+        pending_return = True
+    kind = _handler_kind(sim, entry)
+    if kind == "finally":
+        finally_statements, _ = _parse_finally_handler(sim, entry, base_depth)
+        normal = _capture_normal_path(sim, normal_start, entry, region_end, base_depth)
+        if pending_return and normal and normal[-1].kind == "return":
+            normal = normal[:-1]
+        else_statements, continuation = _split_finally(normal, finally_statements)
+        parts = [("try:", statements)]
+        if else_statements:
+            parts.append(("else:", else_statements))
+        parts.append(("finally:", finally_statements))
+        sim.emit("try", _block_text(parts), instruction)
+        _emit_continuation(sim, continuation, region_end)
+        return
+    handlers, merge_offset, duplicated, handler_terminates, handler_end = _parse_except_handlers(sim, entry, base_depth)
+    # An outer try whose body is exactly this try has no entry
+    # covering the body; its handler is reached from this try's
+    # handler cleanup entries.
+    outer_handlers = None
+    for candidate in sim.exception_entries:
+        if id(candidate) in sim.consumed_entries:
+            continue
+        if not (entry.target <= candidate.start <= handler_end):
+            continue
+        if candidate.target <= entry.target or candidate.target not in sim.offset_index:
+            continue
+        handler = sim.instructions[sim.offset_index[candidate.target]]
+        if handler.opname == "PUSH_EXC_INFO" and _handler_kind(sim, candidate) == "except":
+            for other in sim.exception_entries:
+                if other.target == candidate.target:
+                    sim.consumed_entries.add(id(other))
+            outer_handlers, _m, _d, _t, _e = _parse_except_handlers(sim, candidate, base_depth)
+            break
+    # A finally clause wraps the except handlers in its own entry.
+    finally_statements = None
+    for candidate in sim.exception_entries:
+        if id(candidate) in sim.consumed_entries:
+            continue
+        if candidate.start > entry.target and candidate.target in sim.offset_index:
+            handler = sim.instructions[sim.offset_index[candidate.target]]
+            if handler.opname == "PUSH_EXC_INFO" and _handler_kind(sim, candidate) == "finally":
+                # Only the entry whose protected range covers the
+                # handler/else path belongs to this try.
+                if candidate.start <= entry.target + 64:
+                    # Every entry pointing at this finally handler
+                    # (else path, handler cleanup) belongs to it.
+                    for other in sim.exception_entries:
+                        if other.target == candidate.target:
+                            sim.consumed_entries.add(id(other))
+                    finally_statements, _ = _parse_finally_handler(sim, candidate, base_depth)
+                    break
+    if handler_terminates and finally_statements is None and duplicated is None and merge_offset is None:
+        # The handler always leaves the construct, so the normal
+        # path after the body is the continuation, not an else.
+        end = region_end if region_end is not None else entry.target
+        _set_index(sim, normal_start)
+        normal = sim.process_region(end).statements if normal_start < end else []
+        _clean_stack(sim, base_depth)
+        if normal and normal[-1].kind == "continue":
+            normal = normal[:-1]
+        parts = [("try:", statements)]
+        for header, handler_body in handlers:
+            parts.append((header, handler_body))
+        _emit_try(sim, instruction, parts, outer_handlers)
+        _emit_continuation(sim, normal, region_end)
+        return
+    normal = _capture_normal_path(
+        sim, normal_start, entry, region_end, base_depth, None if finally_statements is not None else merge_offset
+    )
+    if pending_return and normal and normal[-1].kind == "return":
+        normal = normal[:-1]
+    if finally_statements is not None:
+        else_statements, continuation = _split_finally(normal, finally_statements)
+    elif duplicated is not None:
+        if duplicated and len(normal) >= len(duplicated) and [s.text for s in normal[-len(duplicated) :]] == [
+            s.text for s in duplicated
+        ]:
+            else_statements = normal[: -len(duplicated)] if duplicated else normal
+            continuation = duplicated
+        else:
+            else_statements = []
+            continuation = normal
+    else:
+        else_statements = normal
+        continuation = []
+    parts = [("try:", statements)]
+    for header, handler_body in handlers:
+        parts.append((header, handler_body))
+    if else_statements:
+        parts.append(("else:", else_statements))
+    if finally_statements is not None:
+        parts.append(("finally:", finally_statements))
+    _emit_try(sim, instruction, parts, outer_handlers)
+    if merge_offset is not None and finally_statements is None and duplicated is None:
+        _set_index(sim, merge_offset)
+        if region_end is not None and merge_offset >= region_end:
+            sim.terminated = True
+            sim.jump_exit = merge_offset
+    else:
+        _emit_continuation(sim, continuation, region_end)
+
+
+def _emit_try(sim, instruction, parts, outer_handlers) -> None:
+    if outer_handlers:
+        inner = Statement("try", _block_text(parts), instruction.starts_line, instruction.offset)
+        outer_parts = [("try:", [inner])]
+        for header, handler_body in outer_handlers:
+            outer_parts.append((header, handler_body))
+        sim.emit("try", _block_text(outer_parts), instruction)
+    else:
+        sim.emit("try", _block_text(parts), instruction)
+
+
+def _capture_normal_path(sim, normal_start, entry, region_end, base_depth, merge_offset=None):
+    """Statements on the normal path after the try body."""
+    if merge_offset is not None:
+        end = merge_offset
+    else:
+        end = entry.target
+        if region_end is not None:
+            end = min(end, region_end)
+    if normal_start >= end:
+        return []
+    _set_index(sim, normal_start)
+    captured = sim.process_region(end).statements
+    _clean_stack(sim, base_depth)
+    return captured
+
+
+def _split_finally(normal, finally_statements):
+    """Split normal path into (else, continuation) around finally."""
+    texts = [s.text for s in normal]
+    finally_texts = [s.text for s in finally_statements]
+    if finally_texts:
+        for pos in range(len(texts) - len(finally_texts) + 1):
+            if texts[pos : pos + len(finally_texts)] == finally_texts:
+                return normal[:pos], normal[pos + len(finally_texts) :]
+    return [], normal
+
+
+def _emit_continuation(sim, continuation, region_end) -> None:
+    for statement in continuation:
+        sim.statements.append(statement)
+    if region_end is not None:
+        _set_index(sim, region_end)
+        sim.terminated = True
+        sim.jump_exit = region_end
+    else:
+        # The normal path already captured everything after the
+        # construct; what remains is handler/cleanup blocks.
+        sim.terminated = True
+        sim.index = len(sim.instructions)
+
+
+def _parse_finally_handler(sim, entry, base_depth):
+    """Parse a finally handler block; return (statements, end)."""
+    saved_index = sim.index
+    saved_stack = list(sim.stack)
+    _set_index(sim, entry.target)
+    sim.index += 1  # PUSH_EXC_INFO
+    sim.stack = saved_stack[:base_depth] + [Expr("exception")]
+    body = sim.process_region(None, stop_ops=frozenset({"RERAISE"}))
+    _clean_stack(sim, base_depth)
+    sim.index = saved_index
+    sim.stack = saved_stack
+    return body.statements, None
+
+
+def _cleanup_offset(sim: _Simulator, start_offset: int) -> int | None:
+    """Offset of the COPY/POP_EXCEPT/RERAISE cleanup block, if any."""
+    for pos, instruction in enumerate(sim.instructions):
+        if instruction.offset < start_offset:
+            continue
+        if instruction.opname == "COPY" and instruction.arg == 3:
+            following = sim.instructions[pos + 1] if pos + 1 < len(sim.instructions) else None
+            if following is not None and following.opname == "POP_EXCEPT":
+                return instruction.offset
+    return None
+
+
+def _parse_except_handlers(sim, entry, base_depth):
+    """Parse except handler blocks.
+
+    Returns (handlers, merge_offset, duplicated_continuation).
+    """
+    saved_index = sim.index
+    saved_stack = list(sim.stack)
+    handlers: list[tuple[str, list[Statement]]] = []
+    merge_offset = None
+    duplicated = None
+    handler_end = entry.target
+    _set_index(sim, entry.target)
+    sim.index += 1  # PUSH_EXC_INFO
+    sim.stack = saved_stack[:base_depth] + [Expr("exception")]
+    while True:
+        current = sim.current
+        if current is None or current.opname == "RERAISE":
+            break
+        if current.opname == "POP_TOP":
+            # Bare except.
+            sim.stack.pop()
+            sim.index += 1
+            header = "except:"
+            next_handler = None
+        else:
+            # Type expression, then CHECK_EXC_MATCH and a jump to
+            # the next handler segment.
+            while sim.current is not None and sim.current.opname != "CHECK_EXC_MATCH":
+                sim.step()
+            if sim.current is None:
+                break
+            type_expr = sim.pop()
+            sim.index += 1  # CHECK_EXC_MATCH
+            jump = sim.current
+            if jump is None or jump.opname != "POP_JUMP_IF_FALSE":
+                raise _Barrier(jump or current, "except handler without a match jump")
+            next_handler = jump.argval
+            sim.index += 1
+            target_name = None
+            current = sim.current
+            if current is not None and current.opname in _STORE_OPS:
+                target_name = str(current.argval)
+                sim.stack.pop()  # the exception
+                sim.index += 1
+            elif current is not None and current.opname == "POP_TOP":
+                sim.stack.pop()
+                sim.index += 1
+            header = f"except {type_expr.render()}"
+            if target_name:
+                header += f" as {target_name}"
+            header += ":"
+        body = sim.process_region(None, stop_ops=frozenset({"POP_EXCEPT"}))
+        handler_body = list(body.statements)
+        if sim.current is not None and sim.current.opname == "POP_EXCEPT":
+            sim.index += 1
+        # Cleanup of an `as` target: None store plus delete.
+        cleanup = [sim.peek(ahead) for ahead in range(3)]
+        if (
+            len(cleanup) == 3
+            and cleanup[0] is not None
+            and cleanup[0].opname == "LOAD_CONST"
+            and cleanup[0].argval is None
+            and cleanup[1] is not None
+            and cleanup[1].opname in _STORE_OPS
+            and cleanup[2] is not None
+            and cleanup[2].opname.startswith("DELETE_")
+        ):
+            sim.index += 3
+        following = sim.current
+        if following is not None and following.opname == "POP_TOP" and sim.loops:
+            # Break from a for loop: pop the iterator, then jump to
+            # the merge point or duplicate the continuation.
+            capture: list[Statement] = []
+            sim.outputs.append(capture)
+            try:
+                sim.step()
+            finally:
+                sim.outputs.pop()
+            handler_body.extend(capture)
+            sim.terminated = False
+        elif following is not None and following.opname == "NOP" and sim.loops and sim.loops[-1].kind == "while":
+            sim.index += 1
+            capture = []
+            sim.outputs.append(capture)
+            try:
+                _emit_break(sim, following)
+            finally:
+                sim.outputs.pop()
+            handler_body.extend(capture)
+            sim.terminated = False
+        elif following is not None and following.opname in ("JUMP_BACKWARD", "JUMP_FORWARD"):
+            target = following.argval
+            if sim.loops and target in sim.loops[-1].continue_targets:
+                handler_body.append(Statement("continue", "continue", following.starts_line, following.offset))
+            elif sim.loops and target >= sim.loops[-1].exit_offset:
+                handler_body.append(Statement("break", "break", following.starts_line, following.offset))
+                sim.loops[-1].break_target = target
+            elif target < entry.target:
+                merge_offset = target
+            sim.index += 1
+        elif following is not None and following.opname in ("RETURN_VALUE", "RETURN_CONST"):
+            capture: list[Statement] = []
+            sim.outputs.append(capture)
+            try:
+                sim.step()
+            finally:
+                sim.outputs.pop()
+            handler_body.extend(capture)
+            sim.terminated = False
+        elif following is not None and (next_handler is None or following.offset < next_handler):
+            # Duplicated continuation (or finally inline) up to the
+            # next handler segment, or to the cleanup block after a
+            # bare except handler.
+            end = next_handler
+            if end is None:
+                end = _cleanup_offset(sim, following.offset)
+            is_break = (
+                sim.loops
+                and sim.loops[-1].kind == "while"
+                and end is not None
+                and _matches_after_loop(sim, following.offset, end, sim.loops[-1].exit_offset)
+            )
+            captured = sim.process_region(end).statements
+            _clean_stack(sim, base_depth)
+            if is_break:
+                handler_body.append(
+                    Statement("break", "break", following.starts_line, following.offset)
+                )
+                sim.loops[-1].break_continuation = captured
+            elif duplicated is None:
+                duplicated = captured
+        handlers.append((header, handler_body))
+        if sim.current is not None:
+            handler_end = max(handler_end, sim.current.offset)
+        if next_handler is None:
+            break
+        _set_index(sim, next_handler)
+        sim.stack = saved_stack[:base_depth] + [Expr("exception")]
+    sim.index = saved_index
+    sim.stack = saved_stack
+    sim.terminated = False
+    handler_terminates = any(
+        body and _is_terminator(body[-1]) for _header, body in handlers
+    )
+    return handlers, merge_offset, duplicated, handler_terminates, handler_end
 
 
 _HANDLERS = {
@@ -1182,10 +2872,22 @@ _HANDLERS = {
     "GET_AWAITABLE": _await_or_yield_from,
     "GET_YIELD_FROM_ITER": _await_or_yield_from,
     "RETURN_GENERATOR": _return_generator,
+    "NOP": _nop,
+    "POP_JUMP_IF_FALSE": _conditional_jump,
+    "POP_JUMP_IF_TRUE": _conditional_jump,
+    "POP_JUMP_IF_NONE": _conditional_jump,
+    "POP_JUMP_IF_NOT_NONE": _conditional_jump,
+    "JUMP_FORWARD": _jump_forward,
+    "JUMP_BACKWARD": _jump_backward,
+    "JUMP_BACKWARD_NO_INTERRUPT": _jump_backward,
+    "GET_ITER": _get_iter,
+    "FOR_ITER": _for_iter,
+    "END_FOR": _end_for,
+    "BEFORE_WITH": _before_with,
 }
 
 
 def reconstruct(code: types.CodeType) -> Reconstruction:
-    """Reconstruct the straight-line statements of one code object."""
+    """Reconstruct the statements of one code object."""
     instructions = list(dis.get_instructions(code))
     return _Simulator(code=code, instructions=instructions).run()

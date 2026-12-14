@@ -7,7 +7,7 @@ is actually recovered instead of a demo that only works on toy inputs.
 
 ## Status
 
-Phases 1 and 2 of 6 are implemented.
+Phases 1, 2 and 3 of 6 are implemented.
 
 Phase 1, the foundation every later phase consumes:
 
@@ -49,17 +49,41 @@ Phase 2, expression reconstruction from the operand stack:
   conversions and format specs, walrus assignments, `await` and
   `yield from` send loops.
 
-What is not recovered yet is reported, never guessed. Control flow
-(`if`, loops, `try`, conditional expressions, comprehensions) stops
-reconstruction at the barrier instruction with the statements before
-it kept; that is phase 3. Function and class bodies appear as
-`<function name>` placeholders; that is phase 4.
+Phase 3, control-flow reconstruction:
+
+- `if`/`elif`/`else` from conditional jumps, including compound
+  conditions (`and`, `or`, `not`, `is None`, chained comparisons,
+  walrus) rebuilt from the jump chain the compiler emits for them.
+- `while` and `for` loops with `else`, `break` and `continue`,
+  recognised by their backward jumps and, for `for`, the iterator
+  protocol (`GET_ITER`/`FOR_ITER`/`END_FOR`).
+- `try`/`except`/`else`/`finally` from the exception table
+  (`co_exceptiontable`), including bare and typed handlers, `as`
+  targets, nested tries and `break`/`continue`/`return` leaving a
+  handler or a `finally` block.
+- `with` statements (single and multiple items), `assert`, and
+  conditional expressions whose branches meet at a merge jump.
+- The compiler duplicates short continuations after a branch
+  instead of jumping to a merge point. Identical statement suffixes
+  on both paths are recognised as that duplicated continuation and
+  emitted once, after the construct.
+
+Some forms compile to bytecode that does not determine a unique
+structured reading, and are normalised to an equivalent form: a loop
+`else` without `break` becomes the continuation after the loop, a
+conditional expression with a duplicated continuation becomes
+`if`/`else`, and nested `with` items merge into one statement. What
+is not recovered yet is reported, never guessed: comprehensions,
+`match` patterns beyond a simple comparison, and async iteration
+stop reconstruction at a barrier with the statements before it kept.
+Function and class bodies appear as `<function name>` placeholders;
+that is phase 4.
 
 ## Roadmap
 
 1. `.pyc` reader and disassembler with tests and CI. **Done.**
 2. Expression reconstruction from the operand stack. **Done.**
-3. Control-flow reconstruction (`if`, `while`, `for`, `try`).
+3. Control-flow reconstruction (`if`, `while`, `for`, `try`). **Done.**
 4. Functions, classes and comprehensions.
 5. Recovery metric against a corpus of real programs, with an honest
    report of what is not recovered.
@@ -81,16 +105,23 @@ enclosing source. The JSON report carries the same reconstruction
 under `code.expressions`, with a `complete` flag and the list of
 unsupported instructions when a barrier stopped the recovery.
 
-Example, from a module with `total = price * quantity` and a function
-whose body uses a loop:
+Example, from the bundled sample module:
 
 ```text
-total = price * quantity
-summarize = <function summarize>
-# unsupported: MAKE_FUNCTION at offset 14: body of summarize lands in phase 4
-# code object summarize
+classify = <function classify>
+total = <function total>
+# unsupported: MAKE_FUNCTION at offset 8: body of classify lands in phase 4
+# code object classify
+if value > 0:
+    return 'positive'
+if value < 0:
+    return 'negative'
+return 'zero'
+# code object total
 result = 0
-# unsupported: GET_ITER at offset 8: control flow and statement forms land in phase 3
+for value in values:
+    result += value
+return result
 ```
 
 ## Security note
@@ -112,8 +143,12 @@ jump targets, block splitting, control-flow edges (including loop
 back-edges), nested code objects, every CLI mode and error path, and
 expression reconstruction: precedence round-trips verified by parsing
 the rendered source back to an equal AST, short-circuit and chained
-comparisons, calls, collections, f-strings, imports, tuple swaps,
-await/yield-from, and the barrier behaviour at control flow.
+comparisons, calls, collections, f-strings, imports, tuple swaps and
+await/yield-from; and control-flow reconstruction: `if`/`elif`/`else`,
+compound conditions, `while`/`for` with `else`/`break`/`continue`,
+`try`/`except`/`else`/`finally`, `with`, `assert` and conditional
+expressions, round-tripped by AST, plus a semantic test that executes
+a reconstructed function body against the original.
 
 ## Requirements
 
