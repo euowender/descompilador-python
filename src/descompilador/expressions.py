@@ -1,4 +1,4 @@
-"""Expression and control-flow reconstruction (phases 2 and 3).
+"""Expression, control-flow and definition reconstruction (phases 2 to 4).
 
 The simulator walks one code object in offset order, maintaining a
 stack of expression trees instead of values. Loads push leaves,
@@ -19,14 +19,26 @@ duplicates short continuations after a branch instead of jumping to
 a merge point; identical statement suffixes on both paths are
 recognised as that duplicated continuation and emitted once, after
 the construct. Forms whose bytecode does not determine a unique
-structured reading (``match``, comprehensions, async iteration)
-stop reconstruction at a reported barrier instead of being guessed.
-Function and class bodies are phase 4 and appear as explicit
-placeholders, never as invented source.
+structured reading (``match``, async iteration, generic type
+parameters) stop reconstruction at a reported barrier instead of
+being guessed.
+
+Phase 4 splices definitions into the enclosing source. A
+``MAKE_FUNCTION`` value stored under a name becomes a ``def`` (or
+``async def``) with its signature rebuilt from the code object and
+the defaults, keyword defaults and annotations pushed before it;
+decorator calls and the ``__build_class__`` call become decorator
+lines and ``class`` statements; a lambda renders inline. List, set
+and dict comprehensions are inlined by CPython 3.12 (PEP 709) and
+are recognised by their saved-variable prologue, while a generator
+expression is still a nested code object whose ``for``/``if``/``yield``
+nesting is folded back into clauses. Bodies are reconstructed
+recursively, so definitions nest to any depth.
 """
 
 from __future__ import annotations
 
+import ast
 import dis
 import types
 from dataclasses import dataclass, field
@@ -107,6 +119,8 @@ class Expr:
             return _PREC_AWAIT
         if self.kind in ("call", "attr", "subscript"):
             return _PREC_POSTFIX
+        if self.kind == "function" and self.value == "<lambda>":
+            return _PREC_YIELD
         return _PREC_ATOM
 
     def render(self, parent_precedence: int = 0, *, strict: bool = False) -> str:
@@ -132,7 +146,17 @@ class Expr:
         if kind == "code":
             return f"<code {self.value}>"
         if kind == "function":
+            if self.value == "<lambda>":
+                params = _render_parameters(self.extra["code"], self.extra)
+                body = self.extra.get("lambda_body", "<unsupported>")
+                return f"lambda {params}: {body}" if params else f"lambda: {body}"
             return f"<function {self.value}>"
+        if kind == "class":
+            return f"<class {self.value}>"
+        if kind == "decorated":
+            return self.children[0].render()
+        if kind == "comprehension":
+            return _render_comprehension(self)
         if kind == "binop":
             left, right = self.children
             if self.value == "**":
@@ -161,6 +185,8 @@ class Expr:
         if kind == "call":
             function, args = self.children[0], self.children[1:]
             rendered = [arg.render() for arg in args]
+            if len(args) == 1 and not self.extra and args[0].kind == "comprehension" and args[0].value == "genexpr":
+                rendered[0] = rendered[0][1:-1]
             for keyword, value in self.extra or ():
                 rendered.append(f"**{value.render()}" if keyword is None else f"{keyword}={value.render()}")
             return f"{function.render(_PREC_POSTFIX)}({', '.join(rendered)})"
@@ -295,6 +321,82 @@ def _render_fstring(expr: Expr) -> str:
     return f"f{quote}{inner.replace(quote, chr(92) + quote)}{quote}"
 
 
+def _parameter_names(code: types.CodeType):
+    """(positional, posonly_count, kwonly, vararg, kwarg) for a code object."""
+    positional = list(code.co_varnames[: code.co_argcount])
+    kwonly = list(code.co_varnames[code.co_argcount : code.co_argcount + code.co_kwonlyargcount])
+    pos = code.co_argcount + code.co_kwonlyargcount
+    vararg = kwarg = None
+    if code.co_flags & 0x04:  # CO_VARARGS
+        vararg = code.co_varnames[pos]
+        pos += 1
+    if code.co_flags & 0x08:  # CO_VARKEYWORDS
+        kwarg = code.co_varnames[pos]
+    return positional, code.co_posonlyargcount, kwonly, vararg, kwarg
+
+
+def _render_parameters(code: types.CodeType, payload: dict) -> str:
+    """Rebuild a parameter list from the code object and MAKE_FUNCTION data."""
+    positional, posonly, kwonly, vararg, kwarg = _parameter_names(code)
+    defaults = payload.get("defaults", ())
+    kwdefaults = payload.get("kwdefaults", {})
+    annotations = payload.get("annotations", {})
+
+    def render(name: str, default: Expr | None) -> str:
+        text = name
+        if name in annotations:
+            text += f": {annotations[name].render()}"
+            if default is not None:
+                text += f" = {default.render()}"
+        elif default is not None:
+            text += f"={default.render()}"
+        return text
+
+    parts: list[str] = []
+    first_default = len(positional) - len(defaults)
+    for index, name in enumerate(positional):
+        default = defaults[index - first_default] if index >= first_default else None
+        parts.append(render(name, default))
+        if posonly and index == posonly - 1:
+            parts.append("/")
+    if vararg is not None:
+        text = f"*{vararg}"
+        if vararg in annotations:
+            text += f": {annotations[vararg].render()}"
+        parts.append(text)
+    elif kwonly:
+        parts.append("*")
+    for name in kwonly:
+        parts.append(render(name, kwdefaults.get(name)))
+    if kwarg is not None:
+        text = f"**{kwarg}"
+        if kwarg in annotations:
+            text += f": {annotations[kwarg].render()}"
+        parts.append(text)
+    return ", ".join(parts)
+
+
+def _render_comprehension(expr: Expr) -> str:
+    clauses = []
+    for clause in expr.extra:
+        if clause[0] == "for":
+            _, target, iterable, is_async = clause
+            prefix = "async for" if is_async else "for"
+            clauses.append(f"{prefix} {target} in {iterable.render(_PREC_OR)}")
+        else:
+            clauses.append(f"if {clause[1].render(_PREC_OR)}")
+    joined = " ".join(clauses)
+    if expr.value == "dict":
+        key, value = expr.children
+        return "{" + f"{key.render(_PREC_WALRUS, strict=True)}: {value.render(_PREC_WALRUS, strict=True)} {joined}" + "}"
+    element = expr.children[0].render(_PREC_WALRUS, strict=True)
+    if expr.value == "list":
+        return f"[{element} {joined}]"
+    if expr.value == "set":
+        return "{" + f"{element} {joined}" + "}"
+    return f"({element} {joined})"  # genexpr
+
+
 @dataclass(frozen=True)
 class Statement:
     kind: str
@@ -320,8 +422,9 @@ class Unsupported:
 class Reconstruction:
     """Statements recovered from one code object.
 
-    ``complete`` is false when a barrier stopped reconstruction or a
-    placeholder stands in for a body a later phase will recover.
+    ``complete`` is false when a barrier stopped reconstruction, a
+    nested body could not be fully recovered, or a definition value
+    never reached a definition position.
     """
 
     statements: tuple[Statement, ...]
@@ -432,6 +535,15 @@ class _Simulator:
     offset_index: dict[int, int] = field(default_factory=dict)
     expr_start_offset: int = 0
     at_boundary: bool = True
+    # Definition values (function/class/decorated) created in this
+    # code object, and the ids of those that reached a definition
+    # position; the rest render as placeholders and are reported.
+    definition_exprs: list[Expr] = field(default_factory=list)
+    consumed_definitions: set[int] = field(default_factory=set)
+    # Comprehension variable-restore stores that follow the result
+    # store of an immediately assigned comprehension: already
+    # accounted for, stepped over as no-ops.
+    noop_offsets: set[int] = field(default_factory=set)
 
     @property
     def statements(self) -> list[Statement]:
@@ -509,8 +621,19 @@ class _Simulator:
                     self.barrier(exc.instruction, exc.reason)
                 finally:
                     self.outputs.pop()
+        for expr in self.definition_exprs:
+            if id(expr) not in self.consumed_definitions:
+                self.unsupported.append(
+                    Unsupported(
+                        expr.extra.get("offset", 0),
+                        "MAKE_FUNCTION",
+                        f"{expr.value} is not in a definition position; its body is not spliced",
+                    )
+                )
         residual = tuple(
-            expr.render() for expr in self.stack if expr.kind not in ("null", "iterator", "with_exit", "exception")
+            expr.render()
+            for expr in self.stack
+            if expr.kind not in ("null", "iterator", "with_exit", "exception", "saved", "collection")
         )
         return Reconstruction(
             statements=tuple(captured),
@@ -589,6 +712,9 @@ class _Simulator:
 
     def step(self) -> None:
         instruction = self.current
+        if instruction.offset in self.noop_offsets:
+            self.index += 1
+            return
         if self.at_boundary and instruction.opname not in _NOISE:
             self.expr_start_offset = instruction.offset
             self.at_boundary = False
@@ -610,6 +736,8 @@ def _barrier_reason(opname: str) -> str:
         return "match statements are not reconstructed yet"
     if opname in ("GET_AITER", "GET_ANEXT", "END_ASYNC_FOR"):
         return "async iteration is not reconstructed yet"
+    if opname in ("CALL_INTRINSIC_2", "LOAD_FROM_DICT_OR_GLOBALS"):
+        return "generic type parameters are not reconstructed yet"
     return "this instruction form is not reconstructed yet"
 
 
@@ -911,13 +1039,27 @@ def _assign(sim: _Simulator, instruction, target: str, expr: Expr) -> None:
     if expr.kind in ("import_module", "import_from"):
         _import_store(sim, instruction, target, expr)
         return
+    if expr.kind in ("function", "class", "decorated") and expr.value != "<lambda>":
+        # A definition value stored under a plain name is a def/class
+        # statement; the body is spliced in here.
+        if not target.isidentifier():
+            raise _Barrier(instruction, f"definition of {expr.value} stored to {target}")
+        sim.flush_pending()
+        sim.consumed_definitions.add(id(expr))
+        kind = "class_definition" if _definition_inner(expr).kind == "class" else "function_definition"
+        sim.emit(kind, _definition_text(sim, expr, target), instruction)
+        return
+    if target == "__doc__" and expr.kind == "const" and isinstance(expr.value, str):
+        sim.emit("docstring", repr(expr.value), instruction)
+        return
     # Walrus: the same tree is still on the stack below the copy that
     # was just stored, and the next instruction consumes it as a value
     # rather than storing it again (which would be a chained target).
     following = sim.current
     limit = sim.limits[-1] if sim.limits else None
     if (
-        any(item is expr for item in sim.stack)
+        target != "__classcell__"
+        and any(item is expr for item in sim.stack)
         and following is not None
         and following.opname not in _STORE_OPS
         and (limit is None or following.offset < limit)
@@ -961,6 +1103,7 @@ def _return(sim: _Simulator, instruction) -> None:
     following = sim.current
     trailing_none = expr.kind == "const" and expr.value is None and (
         sim.code.co_name == "<module>"
+        or not (sim.code.co_flags & 0x03)  # module and class bodies
         or following is None
         or following.offset in sim.skip_offsets
         or following.opname in ("PUSH_EXC_INFO", "CLEANUP_THROW")
@@ -1012,7 +1155,7 @@ def _build_map(sim: _Simulator, instruction) -> None:
 
 def _extend_collection(sim: _Simulator, instruction) -> None:
     if instruction.arg != 1:
-        raise _Barrier(instruction, "collection building inside a comprehension lands in phase 4")
+        raise _Barrier(instruction, "collection building at comprehension depth outside a comprehension")
     item = sim.pop()
     if not sim.stack:
         raise _Barrier(instruction, "operand stack underflow")
@@ -1036,7 +1179,7 @@ def _extend_collection(sim: _Simulator, instruction) -> None:
 def _append_collection(sim: _Simulator, instruction) -> None:
     if instruction.opname == "MAP_ADD":
         if instruction.arg != 1:
-            raise _Barrier(instruction, "dict comprehension lands in phase 4")
+            raise _Barrier(instruction, "MAP_ADD at comprehension depth outside a comprehension")
         value, key = sim.pop(), sim.pop()
         collection = sim.stack[-1] if sim.stack else None
         if collection is None or collection.kind != "dict":
@@ -1044,7 +1187,7 @@ def _append_collection(sim: _Simulator, instruction) -> None:
         sim.stack[-1] = Expr("dict", extra=collection.extra + ((key, value),))
     else:
         if instruction.arg != 1:
-            raise _Barrier(instruction, "comprehension element building lands in phase 4")
+            raise _Barrier(instruction, "element building at comprehension depth outside a comprehension")
         item = sim.pop()
         collection = sim.stack[-1] if sim.stack else None
         expected = "list" if instruction.opname == "LIST_APPEND" else "set"
@@ -1080,12 +1223,13 @@ def _keyword_names(sim: _Simulator, instruction) -> None:
 def _call(sim: _Simulator, instruction) -> None:
     args = sim.pop_many(instruction.arg)
     function = sim.pop()
-    if sim.stack and sim.stack[-1].kind in ("null", "name", "attr") or sim.stack:
-        # The slot below the callable is the NULL pushed by
-        # PUSH_NULL/LOAD_GLOBAL/LOAD_ATTR, or the self of an unbound
-        # method; either way the rendered call is the same.
-        if sim.stack:
-            sim.stack.pop()
+    # The slot below the callable is the NULL pushed by
+    # PUSH_NULL/LOAD_GLOBAL/LOAD_ATTR, or the self of an unbound
+    # method. Three definition patterns reuse that slot instead:
+    # a decorator (callable is the definition, slot is the
+    # decorator), a generator expression (callable is the iterator,
+    # slot is the <genexpr> function) and __build_class__.
+    slot = sim.stack.pop() if sim.stack else None
     keywords: tuple = ()
     if sim.keyword_names:
         names = sim.keyword_names
@@ -1094,8 +1238,64 @@ def _call(sim: _Simulator, instruction) -> None:
             raise _Barrier(instruction, "KW_NAMES longer than the argument list")
         keywords = tuple(zip(names, args[len(args) - len(names) :]))
         args = args[: len(args) - len(names)]
-    sim.stack.append(Expr("call", children=(function, *args), extra=keywords))
     sim.index += 1
+    if (
+        function.kind == "name"
+        and function.value == "__build_class__"
+        and len(args) >= 2
+        and args[0].kind == "function"
+        and args[1].kind == "const"
+        and isinstance(args[1].value, str)
+    ):
+        body = args[0]
+        sim.consumed_definitions.add(id(body))
+        expr = Expr(
+            "class",
+            args[1].value,
+            extra={
+                "code": body.extra["code"],
+                "bases": tuple(args[2:]),
+                "keywords": keywords,
+                "offset": instruction.offset,
+            },
+        )
+        sim.definition_exprs.append(expr)
+        sim.stack.append(expr)
+        return
+    if (
+        instruction.arg == 0
+        and function.kind == "iterator"
+        and slot is not None
+        and slot.kind == "function"
+        and slot.value == "<genexpr>"
+    ):
+        sim.consumed_definitions.add(id(slot))
+        sim.stack.append(_genexpr_comprehension(sim, slot, function.children[0], instruction))
+        return
+    if (
+        instruction.arg == 0
+        and function.kind in ("function", "class", "decorated")
+        and function.value != "<lambda>"
+        and slot is not None
+        and slot.kind != "null"
+    ):
+        sim.consumed_definitions.add(id(function))
+        if function.kind == "decorated":
+            decorators = (slot,) + function.extra["decorators"]
+            inner = function.children[0]
+        else:
+            decorators = (slot,)
+            inner = function
+        expr = Expr(
+            "decorated",
+            inner.value,
+            children=(inner,),
+            extra={"decorators": decorators, "offset": instruction.offset},
+        )
+        sim.definition_exprs.append(expr)
+        sim.stack.append(expr)
+        return
+    sim.stack.append(Expr("call", children=(function, *args), extra=keywords))
 
 
 def _call_function_ex(sim: _Simulator, instruction) -> None:
@@ -1132,6 +1332,8 @@ def _intrinsic_1(sim: _Simulator, instruction) -> None:
         if value.kind == "list":
             value = Expr("tuple", children=value.children)
         sim.stack.append(value)
+    elif instruction.arg == 4:  # INTRINSIC_ASYNC_GEN_WRAP: yield value, wrapped
+        pass
     elif instruction.arg == 2:  # INTRINSIC_IMPORT_STAR
         module = sim.stack[-1] if sim.stack else _NULL
         sim.index += 1
@@ -1143,25 +1345,95 @@ def _intrinsic_1(sim: _Simulator, instruction) -> None:
     sim.index += 1
 
 
+def _tuple_items(expr: Expr, instruction) -> tuple[Expr, ...]:
+    if expr.kind == "tuple":
+        return expr.children
+    if expr.kind == "const" and isinstance(expr.value, tuple):
+        return tuple(Expr("const", item) for item in expr.value)
+    raise _Barrier(instruction, "MAKE_FUNCTION header value is not a tuple")
+
+
 def _make_function(sim: _Simulator, instruction) -> None:
     code_expr = sim.pop()
     if code_expr.kind != "code":
         raise _Barrier(instruction, "MAKE_FUNCTION without a code constant")
+    code = code_expr.extra
+    if code.co_name.startswith("<generic parameters"):
+        raise _Barrier(instruction, "generic type parameters are not reconstructed yet")
     flags = instruction.arg
     # Pushed in order defaults, kwdefaults, annotations, closure;
-    # popped in reverse. The values belong to the function header,
-    # which phase 4 reconstructs with the body.
-    for flag in (8, 4, 2, 1):
-        if flags & flag:
-            sim.pop()
-    sim.stack.append(Expr("function", code_expr.value))
-    sim.unsupported.append(
-        Unsupported(instruction.offset, instruction.opname, f"body of {code_expr.value} lands in phase 4")
-    )
+    # popped in reverse. They belong to the function header.
+    payload: dict = {"code": code, "offset": instruction.offset}
+    if flags & 8:
+        payload["closure"] = _tuple_items(sim.pop(), instruction)
+    if flags & 4:
+        items = _tuple_items(sim.pop(), instruction)
+        annotations = {}
+        for pos in range(0, len(items) - 1, 2):
+            if items[pos].kind != "const" or not isinstance(items[pos].value, str):
+                raise _Barrier(instruction, "annotation name is not a constant string")
+            annotations[items[pos].value] = items[pos + 1]
+        payload["annotations"] = annotations
+    if flags & 2:
+        mapping = sim.pop()
+        if mapping.kind != "dict":
+            raise _Barrier(instruction, "keyword defaults are not a dict")
+        kwdefaults = {}
+        for key, value in mapping.extra:
+            if key is None or key.kind != "const" or not isinstance(key.value, str):
+                raise _Barrier(instruction, "keyword default name is not a constant string")
+            kwdefaults[key.value] = value
+        payload["kwdefaults"] = kwdefaults
+    if flags & 1:
+        payload["defaults"] = _tuple_items(sim.pop(), instruction)
+    expr = Expr("function", code.co_name, extra=payload)
     sim.index += 1
+    if code.co_name == "<lambda>":
+        body = reconstruct(code)
+        for item in body.unsupported:
+            sim.unsupported.append(
+                Unsupported(item.offset, item.opname, f"in <lambda>: {item.reason}")
+            )
+        payload["lambda_body"] = _lambda_body_text(body)
+    else:
+        sim.definition_exprs.append(expr)
+    sim.stack.append(expr)
+
+
+def _lambda_body_text(body: Reconstruction) -> str:
+    if len(body.statements) == 1 and body.statements[0].kind == "return":
+        return body.statements[0].text[len("return ") :]
+    if not body.statements:
+        return "None"
+    return "<unsupported>"
 
 
 def _load_closure(sim: _Simulator, instruction) -> None:
+    sim.stack.append(Expr("name", instruction.argval))
+    sim.index += 1
+
+
+def _load_super_attr(sim: _Simulator, instruction) -> None:
+    self_expr = sim.pop()
+    class_expr = sim.pop()
+    sim.pop()  # the super callable itself
+    if class_expr.kind == "name" and class_expr.value == "__class__":
+        base = Expr("call", children=(Expr("name", "super"),), extra=())
+    else:
+        base = Expr("call", children=(Expr("name", "super"), class_expr, self_expr), extra=())
+    if instruction.arg & 1:
+        sim.stack.append(_NULL)
+    sim.stack.append(Expr("attr", instruction.argval, (base,)))
+    sim.index += 1
+
+
+def _load_locals(sim: _Simulator, instruction) -> None:
+    sim.stack.append(Expr("locals"))
+    sim.index += 1
+
+
+def _load_from_dict(sim: _Simulator, instruction) -> None:
+    sim.pop()  # the class namespace dict pushed by LOAD_LOCALS
     sim.stack.append(Expr("name", instruction.argval))
     sim.index += 1
 
@@ -1340,11 +1612,25 @@ def _snapshot(sim: _Simulator):
         sim.pending,
         sim.import_pending,
         dict(sim.unpack_groups),
+        list(sim.definition_exprs),
+        set(sim.consumed_definitions),
+        set(sim.noop_offsets),
     )
 
 
 def _restore(sim: _Simulator, snapshot) -> None:
-    unsupported_len, skip_offsets, stack, loop_state, pending, import_pending, unpack_groups = snapshot
+    (
+        unsupported_len,
+        skip_offsets,
+        stack,
+        loop_state,
+        pending,
+        import_pending,
+        unpack_groups,
+        definition_exprs,
+        consumed_definitions,
+        noop_offsets,
+    ) = snapshot
     del sim.unsupported[unsupported_len:]
     sim.skip_offsets = skip_offsets
     sim.stack = stack
@@ -1354,6 +1640,9 @@ def _restore(sim: _Simulator, snapshot) -> None:
     sim.pending = pending
     sim.import_pending = import_pending
     sim.unpack_groups = unpack_groups
+    sim.definition_exprs = definition_exprs
+    sim.consumed_definitions = consumed_definitions
+    sim.noop_offsets = noop_offsets
     sim.stopped = False
 
 
@@ -1509,6 +1798,10 @@ def _jump_sense(instruction, expr: Expr) -> tuple[bool, Expr]:
 def _negate(expr: Expr) -> Expr:
     if expr.kind == "unary" and expr.value == "not":
         return expr.children[0]
+    if expr.kind == "compare" and len(expr.value) == 1:
+        flipped = {"is": "is not", "is not": "is", "in": "not in", "not in": "in"}.get(expr.value[0])
+        if flipped is not None:
+            return Expr("compare", (flipped,), expr.children)
     return Expr("unary", "not", (expr,))
 
 
@@ -2100,6 +2393,10 @@ def _jump_backward(sim: _Simulator, instruction) -> None:
 
 
 def _get_iter(sim: _Simulator, instruction) -> None:
+    prologue = _comprehension_prologue(sim)
+    if prologue is not None:
+        _parse_comprehension(sim, instruction, prologue)
+        return
     iterable = sim.pop()
     sim.stack.append(Expr("iterator", children=(iterable,)))
     sim.index += 1
@@ -2802,6 +3099,421 @@ def _parse_except_handlers(sim, entry, base_depth):
     return handlers, merge_offset, duplicated, handler_terminates, handler_end
 
 
+# -- definitions and comprehensions (phase 4) ------------------------
+# A MAKE_FUNCTION value stored under a name is a def statement, the
+# __build_class__ call is a class statement, and decorator calls wrap
+# either. Bodies are reconstructed recursively and spliced in.
+# Comprehensions are inlined by CPython 3.12: the outermost iterable
+# is evaluated, the target variables are saved with
+# LOAD_FAST_AND_CLEAR, an empty collection is built, and the clauses
+# run as ordinary loops appending to that collection. A generator
+# expression keeps its own code object and is folded back from its
+# for/if/yield nesting.
+
+
+def _definition_inner(expr: Expr) -> Expr:
+    return expr.children[0] if expr.kind == "decorated" else expr
+
+
+def _propagate_unsupported(sim: _Simulator, body: Reconstruction, qualname: str) -> None:
+    for item in body.unsupported:
+        sim.unsupported.append(
+            Unsupported(item.offset, item.opname, f"in {qualname}: {item.reason}")
+        )
+
+
+def _body_statements(sim: _Simulator, code: types.CodeType, *, is_class: bool) -> list[Statement]:
+    body = reconstruct(code)
+    _propagate_unsupported(sim, body, code.co_qualname)
+    statements = list(body.statements)
+    if is_class:
+        # The class body prologue binds __module__ and __qualname__;
+        # a __classcell__ return at the end feeds zero-argument super.
+        if statements and statements[0].text == "__module__ = __name__":
+            statements.pop(0)
+        if statements and statements[0].text.startswith("__qualname__ = "):
+            statements.pop(0)
+        if statements and statements[-1].text in ("return __classcell__", "return __class__"):
+            statements.pop()
+        if statements and statements[-1].text == "__classcell__ = __class__":
+            statements.pop()
+    else:
+        if code.co_consts and isinstance(code.co_consts[0], str):
+            statements.insert(0, Statement("docstring", repr(code.co_consts[0]), code.co_firstlineno, 0))
+        # A global/nonlocal declaration leaves no instruction of its
+        # own; it is recovered from the stores that require it and
+        # written at the top of the body. A declaration for a name
+        # only read cannot be recovered and is not needed.
+        globals_: list[str] = []
+        nonlocals: list[str] = []
+        for instruction in dis.get_instructions(code):
+            if instruction.opname in ("STORE_GLOBAL", "DELETE_GLOBAL"):
+                if instruction.argval not in globals_:
+                    globals_.append(instruction.argval)
+            elif instruction.opname in ("STORE_DEREF", "DELETE_DEREF"):
+                if instruction.argval in code.co_freevars and instruction.argval not in nonlocals:
+                    nonlocals.append(instruction.argval)
+        insert_at = 1 if statements and statements[0].kind == "docstring" else 0
+        declarations = []
+        if globals_:
+            declarations.append(Statement("global", f"global {', '.join(globals_)}", code.co_firstlineno, 0))
+        if nonlocals:
+            declarations.append(
+                Statement("nonlocal", f"nonlocal {', '.join(nonlocals)}", code.co_firstlineno, 0)
+            )
+        statements[insert_at:insert_at] = declarations
+    if body.unsupported and not statements:
+        statements.append(Statement("pass", "pass", code.co_firstlineno, 0))
+    for item in body.unsupported:
+        statements.append(
+            Statement("comment", f"# unsupported: {item.opname} at offset {item.offset}: {item.reason}", None, item.offset)
+        )
+    return statements
+
+
+def _definition_text(sim: _Simulator, expr: Expr, target: str) -> str:
+    inner = _definition_inner(expr)
+    lines: list[str] = []
+    if expr.kind == "decorated":
+        lines.extend(f"@{decorator.render()}" for decorator in expr.extra["decorators"])
+    if inner.kind == "class":
+        parts = [base.render() for base in inner.extra["bases"]]
+        for keyword, value in inner.extra["keywords"]:
+            parts.append(f"**{value.render()}" if keyword is None else f"{keyword}={value.render()}")
+        header = f"class {target}({', '.join(parts)}):" if parts else f"class {target}:"
+        body = _body_statements(sim, inner.extra["code"], is_class=True)
+    else:
+        code = inner.extra["code"]
+        prefix = "async def" if code.co_flags & 0x280 else "def"
+        header = f"{prefix} {target}({_render_parameters(code, inner.extra)})"
+        annotations = inner.extra.get("annotations", {})
+        if "return" in annotations:
+            header += f" -> {annotations['return'].render()}"
+        header += ":"
+        body = _body_statements(sim, code, is_class=False)
+    lines.append(header)
+    lines.extend(_indent_lines(body))
+    return "\n".join(lines)
+
+
+def _genexpr_comprehension(sim: _Simulator, function: Expr, iterable: Expr, instruction) -> Expr:
+    """Fold a <genexpr> code object's for/if/yield nesting into clauses."""
+    code = function.extra["code"]
+    instructions = list(dis.get_instructions(code))
+    for_iter = next((pos for pos, ins in enumerate(instructions) if ins.opname == "FOR_ITER"), None)
+    if for_iter is None or for_iter == 0 or instructions[for_iter - 1].opname != "LOAD_FAST":
+        sim.unsupported.append(
+            Unsupported(instruction.offset, instruction.opname, "generator expression form is not reconstructed yet")
+        )
+        return Expr(
+            "comprehension",
+            "genexpr",
+            children=(Expr("name", "<unsupported>"),),
+            extra=(("for", "x", iterable, False),),
+        )
+    child = _Simulator(code=code, instructions=instructions)
+    child.stack = [Expr("iterator", children=(iterable,))]
+    child.index = for_iter
+    body = child.run()
+    _propagate_unsupported(sim, body, code.co_qualname)
+    try:
+        nodes = ast.parse("\n".join(statement.text for statement in body.statements)).body
+    except SyntaxError:
+        nodes = []
+    clauses: list[tuple] = []
+
+    def walk(nodes: list, first: bool) -> str | None:
+        for node in nodes:
+            if isinstance(node, ast.For) and not node.orelse:
+                clause_iterable = iterable if first else Expr("name", ast.unparse(node.iter))
+                clauses.append(("for", ast.unparse(node.target), clause_iterable, False))
+                return walk(node.body, False)
+            if isinstance(node, ast.If) and not node.orelse:
+                if len(node.body) == 1 and isinstance(node.body[0], ast.Continue):
+                    test = node.test
+                    condition = (
+                        test.operand
+                        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not)
+                        else ast.UnaryOp(op=ast.Not(), operand=test)
+                    )
+                    clauses.append(("if", Expr("name", ast.unparse(condition))))
+                    continue
+                clauses.append(("if", Expr("name", ast.unparse(node.test))))
+                return walk(node.body, False)
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Yield):
+                return ast.unparse(node.value.value) if node.value.value is not None else "None"
+            if (
+                isinstance(node, ast.Return)
+                and isinstance(node.value, ast.Constant)
+                and node.value.value is None
+            ):
+                continue
+            return None
+        return None
+
+    element = walk(nodes, True)
+    if element is None or not clauses:
+        sim.unsupported.append(
+            Unsupported(instruction.offset, instruction.opname, "generator expression form is not reconstructed yet")
+        )
+        element = "<unsupported>"
+        if not clauses:
+            clauses = [("for", "x", iterable, False)]
+    return Expr("comprehension", "genexpr", children=(Expr("name", element),), extra=tuple(clauses))
+
+
+def _comprehension_prologue(sim: _Simulator):
+    """Saved names and build op if the GET_ITER starts a comprehension."""
+    pos = sim.index + 1
+    saved: list[str] = []
+    while pos < len(sim.instructions) and sim.instructions[pos].opname in (
+        "LOAD_FAST_AND_CLEAR",
+        "MAKE_CELL",
+    ):
+        if sim.instructions[pos].opname == "LOAD_FAST_AND_CLEAR":
+            saved.append(sim.instructions[pos].argval)
+        pos += 1
+    if not saved or pos + 3 >= len(sim.instructions):
+        return None
+    swap, build, swap2, for_iter = (sim.instructions[pos + ahead] for ahead in range(4))
+    if swap.opname != "SWAP" or swap.arg != len(saved) + 1:
+        return None
+    if build.opname not in ("BUILD_LIST", "BUILD_SET", "BUILD_MAP") or build.arg != 0:
+        return None
+    if swap2.opname != "SWAP" or swap2.arg != 2 or for_iter.opname != "FOR_ITER":
+        return None
+    kind = {"BUILD_LIST": "list", "BUILD_SET": "set", "BUILD_MAP": "dict"}[build.opname]
+    return saved, kind, pos
+
+
+def _apply_swap(sim: _Simulator, arg: int) -> None:
+    sim.stack[-1], sim.stack[-arg] = sim.stack[-arg], sim.stack[-1]
+
+
+def _parse_comp_condition(sim: _Simulator, active: list[int], clause_end: int) -> Expr | None:
+    """Parse an if clause at a conditional jump, or return None.
+
+    A comprehension condition jumps to the clause body and falls
+    through to a backward jump to the clause FOR_ITER. A conditional
+    expression in the element does not have that shape and is left
+    for the ordinary expression parser.
+    """
+    jumps = [sim.current]
+    pos = sim.index + 1
+    while True:
+        following = sim.instructions[pos] if pos < len(sim.instructions) else None
+        if (
+            following is not None
+            and following.opname in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
+            and following.argval in active
+        ):
+            break
+        segment_jump = _scan_condition_segment(sim, pos)
+        if segment_jump is None:
+            return None
+        candidate = sim.instructions[segment_jump]
+        if candidate.offset >= clause_end:
+            return None
+        segment = sim.instructions[pos : segment_jump + 1]
+        if any(
+            ins.opname in ("END_FOR", "RETURN_VALUE", "RETURN_CONST")
+            or (ins.opname in ("LIST_APPEND", "SET_ADD", "MAP_ADD") and ins.arg >= 2)
+            for ins in segment
+        ):
+            return None
+        jumps.append(candidate)
+        pos = segment_jump + 1
+        if len(jumps) > 16:
+            return None
+    skip = sim.instructions[pos]
+    body_offset = sim.instructions[pos + 1].offset if pos + 1 < len(sim.instructions) else None
+    if jumps[-1].argval != body_offset:
+        return None
+
+    def combine(index: int, built: list[Expr]) -> Expr | None:
+        jump = jumps[index]
+        sense, expr = _jump_sense(jump, built[index])
+        if index == len(jumps) - 1:
+            return expr if sense else _negate(expr)
+        rest = combine(index + 1, built)
+        if rest is None:
+            return None
+        if jump.argval == body_offset:
+            return _combine_boolop("or", expr if sense else _negate(expr), rest)
+        if jump.argval == skip.offset:
+            return _combine_boolop("and", _negate(expr) if sense else expr, rest)
+        return None
+
+    placeholders = [Expr("name", "?")] * len(jumps)
+    if combine(0, placeholders) is None:
+        raise _Barrier(
+            jumps[0],
+            "compound comprehension condition with an intermediate jump is not reconstructed yet",
+        )
+    exprs = [sim.pop()]
+    sim.index += 1
+    for jump in jumps[1:]:
+        while sim.current is not None and sim.current.offset < jump.offset:
+            sim.step()
+            if sim.stopped:
+                raise _Barrier(jump, "comprehension condition could not be reconstructed")
+        exprs.append(sim.pop())
+        sim.index += 1
+    sim.index += 1  # the backward jump to FOR_ITER
+    return combine(0, exprs)
+
+
+def _parse_comprehension(sim: _Simulator, instruction, prologue) -> None:
+    saved, kind, swap_pos = prologue
+    sim.flush_pending()
+    iterable = sim.pop()
+    # Replay the prologue on the simulated stack so the saved
+    # variables, the collection and the iterator sit exactly where
+    # the compiler put them; the restore sequence is then checked
+    # against that arrangement.
+    sim.stack.append(Expr("iterator", children=(iterable,)))
+    for name in saved:
+        sim.stack.append(Expr("saved", name))
+    sim.index = swap_pos
+    _apply_swap(sim, sim.current.arg)
+    sim.index += 2  # SWAP and BUILD_*
+    sim.stack.append(Expr("collection", kind))
+    _apply_swap(sim, 2)
+    sim.index += 1  # SWAP 2; current is FOR_ITER
+    clause_end = sim.current.argval
+    clauses: list[tuple] = []
+    active: list[int] = []
+    element: Expr | None = None
+    append_ops = {"list": "LIST_APPEND", "set": "SET_ADD", "dict": "MAP_ADD"}[kind]
+    while element is None:
+        for_instruction = sim.current
+        if for_instruction is None or for_instruction.opname != "FOR_ITER":
+            raise _Barrier(instruction, "comprehension clause does not start with FOR_ITER")
+        active.append(for_instruction.offset)
+        sim.index += 1
+        target = _parse_for_target(sim, for_instruction)
+        clauses.append(("for", target, iterable, False))
+        # Clause body: if clauses, a nested for clause, or the
+        # element. Each is an expression segment; the terminator
+        # tells them apart.
+        while element is None:
+            base_depth = len(sim.stack)
+            statements_before = len(sim.statements)
+            while True:
+                current = sim.current
+                if current is None:
+                    raise _Barrier(instruction, "comprehension runs past the code object")
+                depth = len(sim.stack) - base_depth
+                if current.opname == append_ops and current.arg >= 2:
+                    if depth != (2 if kind == "dict" else 1):
+                        raise _Barrier(current, "comprehension element left an unexpected stack")
+                    if kind == "dict":
+                        value, key = sim.pop(), sim.pop()
+                        element = Expr("dict_element", children=(key, value))
+                    else:
+                        element = sim.pop()
+                    sim.index += 1
+                    break
+                if current.opname == "GET_ITER" and depth == 1:
+                    following = sim.peek(1)
+                    if following is not None and following.opname == "FOR_ITER":
+                        iterable = sim.pop()
+                        sim.stack.append(Expr("iterator", children=(iterable,)))
+                        sim.index += 1
+                        break
+                if current.opname in _CONDITIONAL_JUMPS and depth == 1:
+                    condition = _parse_comp_condition(sim, active, clause_end)
+                    if condition is not None:
+                        clauses.append(("if", condition))
+                        break
+                if current.opname in ("END_FOR", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT") and depth == 0:
+                    raise _Barrier(current, "comprehension clause body has an unexpected shape")
+                sim.step()
+                if sim.stopped:
+                    raise _Barrier(instruction, "comprehension body could not be reconstructed")
+                if len(sim.statements) != statements_before:
+                    del sim.statements[statements_before:]
+                    raise _Barrier(current, "comprehension body emitted a statement")
+            if element is not None:
+                break
+            if sim.current is not None and sim.current.opname == "FOR_ITER":
+                break  # nested for clause; the outer loop parses it
+            # Otherwise an if clause was consumed; keep scanning the
+            # same clause body for the next clause or the element.
+    # Element built: jump back to the innermost FOR_ITER, then an
+    # END_FOR per clause, innermost first.
+    current = sim.current
+    if (
+        current is None
+        or current.opname not in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
+        or current.argval != active[-1]
+    ):
+        raise _Barrier(instruction, "comprehension element is not followed by its loop jump")
+    sim.index += 1
+    for position, for_offset in enumerate(reversed(active)):
+        current = sim.current
+        if current is None or current.opname != "END_FOR":
+            raise _Barrier(instruction, "comprehension clause is not closed by END_FOR")
+        sim.index += 1
+        if not sim.stack or sim.stack[-1].kind != "iterator":
+            raise _Barrier(instruction, "comprehension iterator is not on the stack")
+        sim.stack.pop()
+        if position < len(active) - 1:
+            current = sim.current
+            if (
+                current is None
+                or current.opname not in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
+                or current.argval != active[-2 - position]
+            ):
+                raise _Barrier(instruction, "comprehension clauses are not closed in order")
+            sim.index += 1
+    if kind == "dict":
+        result = Expr("comprehension", kind, children=element.children, extra=tuple(clauses))
+    else:
+        result = Expr("comprehension", kind, children=(element,), extra=tuple(clauses))
+    for pos in range(len(sim.stack) - 1, -1, -1):
+        if sim.stack[pos].kind == "collection":
+            sim.stack[pos] = result
+            break
+    else:
+        raise _Barrier(instruction, "comprehension collection is not on the stack")
+    # Restore the saved variables. Either a SWAP brings the result
+    # below them and they are stored off the top, or the result is
+    # stored immediately to a local and the restores follow it.
+    current = sim.current
+    if current is not None and current.opname == "SWAP" and current.arg == len(saved) + 1:
+        _apply_swap(sim, current.arg)
+        sim.index += 1
+        for _ in saved:
+            current = sim.current
+            if (
+                current is None
+                or current.opname != "STORE_FAST"
+                or not sim.stack
+                or sim.stack[-1].kind != "saved"
+                or sim.stack[-1].value != current.argval
+            ):
+                raise _Barrier(instruction, "comprehension variable restore has an unexpected shape")
+            sim.stack.pop()
+            sim.index += 1
+        return
+    if current is not None and current.opname == "STORE_FAST":
+        below = sim.stack[-1 - len(saved) : -1] if saved else []
+        restores = [sim.peek(ahead) for ahead in range(1, len(saved) + 1)]
+        if len(below) == len(saved) and all(
+            restore is not None
+            and restore.opname == "STORE_FAST"
+            and placeholder.kind == "saved"
+            and placeholder.value == restore.argval
+            for restore, placeholder in zip(restores, reversed(below))
+        ):
+            for restore in restores:
+                sim.noop_offsets.add(restore.offset)
+            del sim.stack[-1 - len(saved) : -1]
+            return
+    raise _Barrier(instruction, "comprehension variable restore has an unexpected shape")
+
+
 _HANDLERS = {
     **{opname: _skip for opname in _NOISE},
     "PUSH_NULL": _push_null,
@@ -2817,6 +3529,10 @@ _HANDLERS = {
     "LOAD_ASSERTION_ERROR": _load_name,
     "LOAD_BUILD_CLASS": _load_name,
     "LOAD_CLOSURE": _load_closure,
+    "LOAD_FAST_AND_CLEAR": _load_name,
+    "LOAD_SUPER_ATTR": _load_super_attr,
+    "LOAD_LOCALS": _load_locals,
+    "LOAD_FROM_DICT_OR_DEREF": _load_from_dict,
     "BINARY_OP": _binary,
     "UNARY_NEGATIVE": _unary,
     "UNARY_INVERT": _unary,

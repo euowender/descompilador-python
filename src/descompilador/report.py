@@ -114,16 +114,10 @@ def render_text(report: CodeReport, *, indent: int = 0) -> str:
 
 
 def render_source(report: CodeReport) -> str:
-    """Reconstructed statements for a code object and its children.
+    """Reconstructed source for a code object.
 
-    Nested code objects are shown under a comment header because
-    their bodies are not yet spliced into the enclosing source;
-    that is phase 4.
+    Function and class bodies are spliced into the enclosing source
+    (phase 4), so the top-level reconstruction is the whole module;
+    nested code objects remain available in the structured report.
     """
-    lines = [report.expressions.render()] if report.expressions.render() else []
-    for child in report.children:
-        lines.append(f"# code object {child.qualname}")
-        body = render_source(child)
-        if body:
-            lines.append(body)
-    return "\n".join(lines)
+    return report.expressions.render()

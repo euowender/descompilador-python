@@ -175,10 +175,10 @@ class NormalizationTests(unittest.TestCase):
 
 
 class BarrierTests(unittest.TestCase):
-    def test_comprehension_is_a_barrier(self):
+    def test_comprehension_is_reconstructed(self):
         result = reconstruct(compile_source("x = [i * 2 for i in seq]\nz = 3\n"))
-        self.assertFalse(result.complete)
-        self.assertIn("phase 4", result.unsupported[0].reason)
+        self.assertTrue(result.complete, result.render())
+        self.assertEqual(result.statements[0].text, "x = [i * 2 for i in seq]")
 
     def test_async_for_is_a_barrier(self):
         code = compile_source("async def f(seq):\n    async for i in seq:\n        print(i)\n")

@@ -194,11 +194,10 @@ class BarrierTests(unittest.TestCase):
         self.assertTrue(result.complete, result.render())
         self.assertEqual(result.statements[0].text, "if cond:\n    x = 1\nelse:\n    x = 2")
 
-    def test_function_body_is_a_placeholder_not_invented(self):
+    def test_function_body_is_spliced_into_the_source(self):
         result = reconstruct(compile_source("def f(a=1):\n    return a\n"))
-        self.assertFalse(result.complete)
-        self.assertEqual([s.text for s in result.statements], ["f = <function f>"])
-        self.assertIn("phase 4", result.unsupported[0].reason)
+        self.assertTrue(result.complete, result.render())
+        self.assertEqual([s.text for s in result.statements], ["def f(a=1):\n    return a"])
 
     def test_reconstruction_from_pyc_bytes(self):
         pyc = load_pyc_bytes(make_pyc("total = price * quantity\n"))

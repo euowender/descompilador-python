@@ -7,7 +7,7 @@ is actually recovered instead of a demo that only works on toy inputs.
 
 ## Status
 
-Phases 1, 2 and 3 of 6 are implemented.
+Phases 1, 2, 3 and 4 of 6 are implemented.
 
 Phase 1, the foundation every later phase consumes:
 
@@ -68,23 +68,52 @@ Phase 3, control-flow reconstruction:
   on both paths are recognised as that duplicated continuation and
   emitted once, after the construct.
 
+Phase 4, functions, classes and comprehensions:
+
+- A `MAKE_FUNCTION` value stored under a name becomes a `def` or
+  `async def` statement with the body spliced in, recursively, so
+  nested functions and closures nest to any depth. The signature is
+  rebuilt from the code object plus the defaults, keyword defaults
+  and annotations pushed before `MAKE_FUNCTION`: positional-only and
+  keyword-only parameters, `*args`, `**kwargs`, annotations and the
+  return annotation. Docstrings are recovered, and a `global` or
+  `nonlocal` declaration is recovered from the stores that require
+  it. Decorator calls become decorator lines, and a lambda renders
+  inline.
+- The `__build_class__` call becomes a `class` statement with bases
+  and class keywords (`metaclass=...`), the class body spliced in
+  without its `__module__`/`__qualname__` prologue, methods and
+  nested classes included, and zero-argument `super()` recovered
+  from `LOAD_SUPER_ATTR`.
+- List, set and dict comprehensions are inlined by CPython 3.12
+  (PEP 709): the saved-variable prologue is recognised, and the
+  clauses are rebuilt from the loop bytecode, including multiple
+  `for` clauses, `if` clauses with compound conditions, tuple
+  targets, walrus targets and nested comprehensions. A generator
+  expression keeps its own code object; its `for`/`if`/`yield`
+  nesting is folded back into clauses.
+
 Some forms compile to bytecode that does not determine a unique
 structured reading, and are normalised to an equivalent form: a loop
 `else` without `break` becomes the continuation after the loop, a
 conditional expression with a duplicated continuation becomes
-`if`/`else`, and nested `with` items merge into one statement. What
-is not recovered yet is reported, never guessed: comprehensions,
-`match` patterns beyond a simple comparison, and async iteration
-stop reconstruction at a barrier with the statements before it kept.
-Function and class bodies appear as `<function name>` placeholders;
-that is phase 4.
+`if`/`else`, nested `with` items merge into one statement, a
+comprehension `if a and b` becomes `if a if b`, and a `global` or
+`nonlocal` declaration for a name that is only read is not written
+back. Local variable annotations are erased by the compiler and
+cannot be recovered. What is not recovered yet is reported, never
+guessed: `match` patterns beyond a simple comparison, async
+iteration (including async comprehensions), generic type parameters
+(`def f[T](...)`) and compound comprehension conditions whose jumps
+land on an intermediate segment stop reconstruction at a barrier
+with the statements before it kept.
 
 ## Roadmap
 
 1. `.pyc` reader and disassembler with tests and CI. **Done.**
 2. Expression reconstruction from the operand stack. **Done.**
 3. Control-flow reconstruction (`if`, `while`, `for`, `try`). **Done.**
-4. Functions, classes and comprehensions.
+4. Functions, classes and comprehensions. **Done.**
 5. Recovery metric against a corpus of real programs, with an honest
    report of what is not recovered.
 6. Side-by-side bytecode and reconstructed-code view.
@@ -99,29 +128,26 @@ PYTHONPATH=src python -m descompilador module.pyc --source
 PYTHONPATH=src python -m descompilador module.py --source
 ```
 
-`--source` prints the reconstructed statements; nested code objects
-follow under a comment header until phase 4 splices bodies into the
-enclosing source. The JSON report carries the same reconstruction
-under `code.expressions`, with a `complete` flag and the list of
-unsupported instructions when a barrier stopped the recovery.
+`--source` prints the reconstructed module with function and class
+bodies spliced into the enclosing source. The JSON report carries
+the same reconstruction under `code.expressions`, with a `complete`
+flag and the list of unsupported instructions when a barrier stopped
+the recovery.
 
 Example, from the bundled sample module:
 
 ```text
-classify = <function classify>
-total = <function total>
-# unsupported: MAKE_FUNCTION at offset 8: body of classify lands in phase 4
-# code object classify
-if value > 0:
-    return 'positive'
-if value < 0:
-    return 'negative'
-return 'zero'
-# code object total
-result = 0
-for value in values:
-    result += value
-return result
+def classify(value):
+    if value > 0:
+        return 'positive'
+    if value < 0:
+        return 'negative'
+    return 'zero'
+def total(values):
+    result = 0
+    for value in values:
+        result += value
+    return result
 ```
 
 ## Security note
@@ -148,7 +174,10 @@ await/yield-from; and control-flow reconstruction: `if`/`elif`/`else`,
 compound conditions, `while`/`for` with `else`/`break`/`continue`,
 `try`/`except`/`else`/`finally`, `with`, `assert` and conditional
 expressions, round-tripped by AST, plus a semantic test that executes
-a reconstructed function body against the original.
+a reconstructed function body against the original; and definitions:
+signatures, decorators, classes with `super()`, closures, lambdas,
+comprehensions and generator expressions, round-tripped by AST, plus
+a semantic test that executes a reconstructed module.
 
 ## Requirements
 
