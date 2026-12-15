@@ -1,35 +1,37 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="pt-BR">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>descompilador-python: bytecode beside reconstructed source</title>
-<meta name="description" content="Side-by-side view of Python 3.12 bytecode and the source reconstructed from it, with an honest recovery metric measured on standard library modules.">
+<title>descompilador-python: bytecode ao lado do código reconstruído</title>
+<meta name="description" content="Bytecode Python 3.12 ao lado do código reconstruído a partir dele, com métrica honesta de recuperação medida em módulos da biblioteca padrão.">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header class="masthead">
   <div class="masthead-inner">
-    <p class="kicker">Python 3.12 bytecode, read back</p>
-    <h1>Bytecode on the left.<br>Source recovered on the right.</h1>
+    <p class="kicker">Bytecode Python 3.12, lido de volta</p>
+    <h1>Bytecode à esquerda.<br>Código recuperado à direita.</h1>
     <p class="lede">
-      A decompiler built in six phases, standard library only. Every example
-      below was compiled and decompiled by the real tool at build time,
-      including the one where recovery stops at a barrier.
+      Um descompilador construído em seis fases, só com a biblioteca padrão.
+      Cada exemplo abaixo foi compilado e descompilado pela ferramenta real
+      na geração da página, inclusive aquele em que a recuperação para
+      numa barreira.
     </p>
-    <div class="stamp" aria-hidden="true">bytecode &rarr; source</div>
-    <dl class="metric-strip" id="metric-strip" aria-label="Recovery metric on the standard library corpus"></dl>
+    <div class="stamp" aria-hidden="true">bytecode &rarr; código</div>
+    <dl class="metric-strip" id="metric-strip" aria-label="Métrica de recuperação no corpus da biblioteca padrão"></dl>
     <p class="metric-note">
-      Measured on 11 pinned CPython 3.12 standard library modules, failures
-      included. Statement recovery counts only statements whose exact AST
-      came back, so normalised equivalent code scores below its real value.
-      Full report: <a href="recovery-report.md">recovery-report.md</a>.
+      Medido em 11 módulos fixos da biblioteca padrão do CPython 3.12, com
+      as falhas incluídas. A recuperação de comandos só conta comandos cuja
+      AST exata voltou, então código equivalente normalizado pontua abaixo
+      do valor real. Relatório completo:
+      <a href="recovery-report.md">recovery-report.md</a>.
     </p>
   </div>
 </header>
 
 <main>
-  <nav class="tabs" id="tabs" aria-label="Examples"></nav>
+  <nav class="tabs" id="tabs" aria-label="Exemplos"></nav>
 
   <section class="example-head">
     <h2 id="example-title"></h2>
@@ -37,51 +39,51 @@
     <div class="badges" id="example-badges"></div>
   </section>
 
-  <section class="toolbar" aria-label="View controls">
+  <section class="toolbar" aria-label="Controles de visualização">
     <label class="search">
-      <span>Filter bytecode</span>
-      <input id="filter" type="search" placeholder="e.g. JUMP, LOAD, RETURN" autocomplete="off">
+      <span>Filtrar bytecode</span>
+      <input id="filter" type="search" placeholder="ex.: JUMP, LOAD, RETURN" autocomplete="off">
     </label>
-    <button id="toggle-original" type="button" aria-pressed="false">Show original</button>
-    <button id="toggle-wrap" type="button" aria-pressed="false">Wrap lines</button>
-    <button id="copy-reconstructed" type="button">Copy reconstructed</button>
+    <button id="toggle-original" type="button" aria-pressed="false">Mostrar original</button>
+    <button id="toggle-wrap" type="button" aria-pressed="false">Quebrar linhas</button>
+    <button id="copy-reconstructed" type="button">Copiar reconstruído</button>
     <span id="copy-status" role="status" aria-live="polite"></span>
   </section>
 
   <section class="panes" id="panes">
     <article class="pane pane-bytecode">
       <h3>Bytecode <span id="instruction-count"></span></h3>
-      <pre id="bytecode" tabindex="0" aria-label="Bytecode disassembly"></pre>
+      <pre id="bytecode" tabindex="0" aria-label="Desmontagem do bytecode"></pre>
     </article>
     <article class="pane pane-source">
-      <h3>Reconstructed source</h3>
-      <pre id="reconstructed" tabindex="0" aria-label="Reconstructed source code"></pre>
+      <h3>Código reconstruído</h3>
+      <pre id="reconstructed" tabindex="0" aria-label="Código-fonte reconstruído"></pre>
     </article>
     <article class="pane pane-original" id="original-pane" hidden>
-      <h3>Original source</h3>
-      <pre id="original" tabindex="0" aria-label="Original source code"></pre>
+      <h3>Código original</h3>
+      <pre id="original" tabindex="0" aria-label="Código-fonte original"></pre>
     </article>
   </section>
 
   <section class="limits">
-    <h2>What it does not recover</h2>
+    <h2>O que ele não recupera</h2>
     <ul>
-      <li><code>match</code> patterns beyond a simple comparison stop at a barrier.</li>
-      <li>Async iteration and async comprehensions are not reconstructed yet.</li>
-      <li>Local variable annotations are erased by the compiler and cannot come back.</li>
-      <li>Only Python 3.12 bytecode is accepted; other versions are refused by magic number.</li>
-      <li>Comments and formatting never survive compilation, so they never come back.</li>
+      <li>Padrões <code>match</code> além de uma comparação simples param numa barreira.</li>
+      <li>Iteração assíncrona e comprehensions assíncronas ainda não são reconstruídas.</li>
+      <li>Anotações de variáveis locais são apagadas pelo compilador e não têm como voltar.</li>
+      <li>Só bytecode Python 3.12 é aceito; outras versões são recusadas pelo número mágico.</li>
+      <li>Comentários e formatação nunca sobrevivem à compilação, então nunca voltam.</li>
     </ul>
     <p>
-      Source and tests:
+      Código e testes:
       <a href="https://github.com/euowender/descompilador-python">github.com/euowender/descompilador-python</a>
     </p>
   </section>
 </main>
 
 <footer>
-  <p>Built by Wender Rocha de Oliveira. Demonstration data generated by
-  <code>tools/build_demo.py</code> from the decompiler itself.</p>
+  <p>Feito por Wender Rocha de Oliveira. Dados da demonstração gerados por
+  <code>tools/build_demo.py</code> a partir do próprio descompilador.</p>
 </footer>
 
 <script src="data.js"></script>

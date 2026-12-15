@@ -17,16 +17,16 @@ const copyStatusEl = document.getElementById("copy-status");
 let current = data.examples[0];
 
 function percent(value) {
-  return Math.round(value * 1000) / 10 + "%";
+  return (Math.round(value * 1000) / 10).toString().replace(".", ",") + "%";
 }
 
 function renderMetricStrip() {
   const corpus = data.corpus;
   const items = [
-    ["Statement recovery", percent(corpus.recovery)],
-    ["Statements recovered", corpus.recoveredStatements + " / " + corpus.originalStatements],
-    ["Parseable modules", corpus.parseableFiles + " / " + corpus.files],
-    ["Exact modules", corpus.exactFiles + " / " + corpus.files],
+    ["Recuperação de comandos", percent(corpus.recovery)],
+    ["Comandos recuperados", corpus.recoveredStatements + " / " + corpus.originalStatements],
+    ["Módulos legíveis", corpus.parseableFiles + " / " + corpus.files],
+    ["Módulos exatos", corpus.exactFiles + " / " + corpus.files],
   ];
   document.getElementById("metric-strip").innerHTML = items
     .map(([label, value]) => "<div><dt>" + label + "</dt><dd>" + value + "</dd></div>")
@@ -44,7 +44,16 @@ function renderBytecode() {
   );
   bytecodeEl.textContent = lines.length
     ? lines.join("\n")
-    : "No instruction lines match \"" + filterEl.value.trim() + "\".";
+    : "Nenhuma linha de instrução casa com \"" + filterEl.value.trim() + "\".";
+}
+
+
+// Traduz só a exibição das barreiras; o dado gerado continua o real.
+function traduzBarreira(texto) {
+  return texto
+    .replace("match statements are not reconstructed yet", "comandos match ainda não são reconstruídos")
+    .replace("this instruction form is not reconstructed yet", "esta forma de instrução ainda não é reconstruída")
+    .replace("in ", "em ");
 }
 
 function badge(text, kind) {
@@ -62,17 +71,17 @@ function selectExample(example) {
   titleEl.textContent = example.title;
   noteEl.textContent = example.note;
   badgesEl.replaceChildren(
-    badge("statement recovery " + percent(example.recovery), example.recovery >= 0.99 ? "good" : ""),
-    badge(example.exact ? "exact AST" : "not exact", example.exact ? "good" : ""),
+    badge("recuperação de comandos " + percent(example.recovery), example.recovery >= 0.99 ? "good" : ""),
+    badge(example.exact ? "AST exata" : "não exata", example.exact ? "good" : ""),
     badge(
-      example.complete ? "complete, no barrier" : "stopped at a barrier",
+      example.complete ? "completo, sem barreira" : "parou numa barreira",
       example.complete ? "good" : "warn"
     )
   );
   if (example.barriers.length) {
-    badgesEl.appendChild(badge(example.barriers.join("; "), "warn"));
+    badgesEl.appendChild(badge(example.barriers.map(traduzBarreira).join("; "), "warn"));
   }
-  instructionCountEl.textContent = "(" + example.instructions + " instructions)";
+  instructionCountEl.textContent = "(" + example.instructions + " instruções)";
   reconstructedEl.textContent = example.reconstructed;
   originalEl.textContent = example.original;
   copyStatusEl.textContent = "";
@@ -102,7 +111,7 @@ toggleOriginal.addEventListener("click", () => {
   originalPane.hidden = !show;
   panesEl.classList.toggle("show-original", show);
   toggleOriginal.setAttribute("aria-pressed", String(show));
-  toggleOriginal.textContent = show ? "Hide original" : "Show original";
+  toggleOriginal.textContent = show ? "Esconder original" : "Mostrar original";
 });
 
 const toggleWrap = document.getElementById("toggle-wrap");
@@ -114,9 +123,9 @@ toggleWrap.addEventListener("click", () => {
 document.getElementById("copy-reconstructed").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(current.reconstructed);
-    copyStatusEl.textContent = "Copied.";
+    copyStatusEl.textContent = "Copiado.";
   } catch (error) {
-    copyStatusEl.textContent = "Copy blocked by the browser; select the text manually.";
+    copyStatusEl.textContent = "Cópia bloqueada pelo navegador; selecione o texto manualmente.";
   }
 });
 

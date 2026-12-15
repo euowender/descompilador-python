@@ -1,158 +1,172 @@
 # descompilador-python
 
-A Python bytecode decompiler built in phases, in pure standard library
-Python. The goal is to recover readable source code from compiled
-`.pyc` files, with an honest measurement of how much of a real program
-is actually recovered instead of a demo that only works on toy inputs.
+Um descompilador de bytecode Python construído em fases, só com a
+biblioteca padrão do Python. O objetivo é recuperar código-fonte
+legível de arquivos `.pyc` compilados, com uma medição honesta de
+quanto de um programa real é de fato recuperado, em vez de uma
+demonstração que só funciona em exemplos de brinquedo.
 
-## Status
+## Estado
 
-All 6 phases are implemented. The project is complete at version 1.0.0, with its limits measured and declared below instead of hidden.
+As 6 fases estão implementadas. O projeto está completo na versão
+1.0.0, com os limites medidos e declarados abaixo, em vez de
+escondidos.
 
-Phase 1, the foundation every later phase consumes:
+Fase 1, a base que todas as fases seguintes consomem:
 
-- `.pyc` reader with full header validation (PEP 552): magic number,
-  timestamp-based and hash-based invalidation flags, source mtime,
-  source size and source hash. A file compiled by another CPython
-  version is refused with both magic values named, because bytecode is
-  not portable across releases and guessing would produce plausible but
-  wrong output.
-- Instruction decoder with operands resolved against the code object
-  tables (constants, names, locals, comparisons), jump targets as
-  offsets, a coarse category per opcode and net stack effect.
-- Basic blocks and control-flow edges that distinguish fallthrough
-  from taken jumps, including backward edges for loops.
-- Recursive analysis of nested code objects (functions, classes,
-  comprehensions) with a structured report, an opcode histogram and a
-  text disassembly.
-- Command line interface for `.pyc` and `.py` inputs, with JSON output.
+- Leitor de `.pyc` com validação completa do cabeçalho (PEP 552):
+  número mágico, flags de invalidação por data e por hash, data do
+  código-fonte, tamanho do código-fonte e hash do código-fonte. Um
+  arquivo compilado por outra versão do CPython é recusado com os
+  dois valores mágicos nomeados, porque bytecode não é portável
+  entre versões e adivinhar produziria saída plausível, mas errada.
+- Decodificador de instruções com operandos resolvidos contra as
+  tabelas do objeto de código (constantes, nomes, locais,
+  comparações), destinos de salto como deslocamentos, uma categoria
+  geral por opcode e o efeito líquido na pilha.
+- Blocos básicos e arestas de fluxo de controle que distinguem a
+  queda natural dos saltos tomados, incluindo arestas para trás nos
+  laços.
+- Análise recursiva dos objetos de código aninhados (funções,
+  classes, comprehensions) com relatório estruturado, histograma de
+  opcodes e desmontagem em texto.
+- Linha de comando para entradas `.pyc` e `.py`, com saída JSON.
 
-Phase 2, expression reconstruction from the operand stack:
+Fase 2, reconstrução de expressões a partir da pilha de operandos:
 
-- A stack simulator walks one code object holding expression trees
-  instead of values. Loads push leaves, operators combine them, and
-  stores become statements: assignments (including chained, tuple,
-  unpacking with a starred target, annotated and augmented),
-  expression statements, `return`, `del`, `raise` and imports.
-- Rendering follows Python operator precedence and associativity, so
-  parentheses appear exactly where removing them would change the
-  meaning: `(a + b) * c`, `a - (b - c)`, `-a ** 2`, `not (a and b)`.
-  The test suite parses the rendered output back and compares ASTs.
-- Short-circuit operators are reconstructed from their compiler
-  patterns: `and`/`or` from `COPY` plus a conditional jump, and
-  chained comparisons such as `a < b <= c` from the
-  `SWAP`/`COPY`/`COMPARE_OP` sequence, including the duplicated
-  continuation block the compiler emits for the false path.
-- Calls with positional, keyword, `*args` and `**kwargs` arguments,
-  method calls, attribute and subscript access with slices,
-  list/tuple/set/dict displays with unpacking, f-strings with
-  conversions and format specs, walrus assignments, `await` and
-  `yield from` send loops.
+- Um simulador de pilha percorre um objeto de código guardando
+  árvores de expressão em vez de valores. Cargas empilham folhas,
+  operadores as combinam e armazenamentos viram comandos:
+  atribuições (incluindo encadeada, tupla, desempacotamento com alvo
+  com estrela, anotada e aumentada), comandos de expressão,
+  `return`, `del`, `raise` e imports.
+- A renderização segue a precedência e a associatividade dos
+  operadores do Python, então parênteses aparecem exatamente onde
+  removê-los mudaria o sentido: `(a + b) * c`, `a - (b - c)`,
+  `-a ** 2`, `not (a and b)`. A suíte de testes lê a saída
+  renderizada de volta e compara as ASTs.
+- Operadores de curto-circuito são reconstruídos a partir dos
+  padrões do compilador: `and`/`or` a partir de `COPY` mais um salto
+  condicional, e comparações encadeadas como `a < b <= c` a partir
+  da sequência `SWAP`/`COPY`/`COMPARE_OP`, incluindo o bloco de
+  continuação duplicado que o compilador emite para o caminho falso.
+- Chamadas com argumentos posicionais, nomeados, `*args` e
+  `**kwargs`, chamadas de método, acesso a atributo e a índice com
+  fatias, exibições de lista/tupla/conjunto/dicionário com
+  desempacotamento, f-strings com conversões e especificações de
+  formato, atribuições walrus, `await` e laços de envio do
+  `yield from`.
 
-Phase 3, control-flow reconstruction:
+Fase 3, reconstrução do fluxo de controle:
 
-- `if`/`elif`/`else` from conditional jumps, including compound
-  conditions (`and`, `or`, `not`, `is None`, chained comparisons,
-  walrus) rebuilt from the jump chain the compiler emits for them.
-- `while` and `for` loops with `else`, `break` and `continue`,
-  recognised by their backward jumps and, for `for`, the iterator
-  protocol (`GET_ITER`/`FOR_ITER`/`END_FOR`).
-- `try`/`except`/`else`/`finally` from the exception table
-  (`co_exceptiontable`), including bare and typed handlers, `as`
-  targets, nested tries and `break`/`continue`/`return` leaving a
-  handler or a `finally` block.
-- `with` statements (single and multiple items), `assert`, and
-  conditional expressions whose branches meet at a merge jump.
-- The compiler duplicates short continuations after a branch
-  instead of jumping to a merge point. Identical statement suffixes
-  on both paths are recognised as that duplicated continuation and
-  emitted once, after the construct.
+- `if`/`elif`/`else` a partir dos saltos condicionais, incluindo
+  condições compostas (`and`, `or`, `not`, `is None`, comparações
+  encadeadas, walrus) remontadas a partir da cadeia de saltos que o
+  compilador emite para elas.
+- Laços `while` e `for` com `else`, `break` e `continue`,
+  reconhecidos pelos saltos para trás e, no `for`, pelo protocolo
+  do iterador (`GET_ITER`/`FOR_ITER`/`END_FOR`).
+- `try`/`except`/`else`/`finally` a partir da tabela de exceções
+  (`co_exceptiontable`), incluindo tratadores nus e tipados, alvos
+  com `as`, tries aninhados e `break`/`continue`/`return` saindo de
+  um tratador ou de um bloco `finally`.
+- Comandos `with` (um item e vários itens), `assert` e expressões
+  condicionais cujos ramos se encontram num salto de junção.
+- O compilador duplica continuações curtas depois de um ramo em vez
+  de saltar para um ponto de junção. Sufixos idênticos de comandos
+  nos dois caminhos são reconhecidos como essa continuação duplicada
+  e emitidos uma vez, depois da construção.
 
-Phase 4, functions, classes and comprehensions:
+Fase 4, funções, classes e comprehensions:
 
-- A `MAKE_FUNCTION` value stored under a name becomes a `def` or
-  `async def` statement with the body spliced in, recursively, so
-  nested functions and closures nest to any depth. The signature is
-  rebuilt from the code object plus the defaults, keyword defaults
-  and annotations pushed before `MAKE_FUNCTION`: positional-only and
-  keyword-only parameters, `*args`, `**kwargs`, annotations and the
-  return annotation. Docstrings are recovered, and a `global` or
-  `nonlocal` declaration is recovered from the stores that require
-  it. Decorator calls become decorator lines, and a lambda renders
-  inline.
-- The `__build_class__` call becomes a `class` statement with bases
-  and class keywords (`metaclass=...`), the class body spliced in
-  without its `__module__`/`__qualname__` prologue, methods and
-  nested classes included, and zero-argument `super()` recovered
-  from `LOAD_SUPER_ATTR`.
-- List, set and dict comprehensions are inlined by CPython 3.12
-  (PEP 709): the saved-variable prologue is recognised, and the
-  clauses are rebuilt from the loop bytecode, including multiple
-  `for` clauses, `if` clauses with compound conditions, tuple
-  targets, walrus targets and nested comprehensions. A generator
-  expression keeps its own code object; its `for`/`if`/`yield`
-  nesting is folded back into clauses.
+- Um valor de `MAKE_FUNCTION` guardado sob um nome vira um comando
+  `def` ou `async def` com o corpo encaixado, recursivamente, então
+  funções aninhadas e closures aninham em qualquer profundidade. A
+  assinatura é remontada a partir do objeto de código mais os
+  valores padrão, padrões nomeados e anotações empilhados antes do
+  `MAKE_FUNCTION`: parâmetros só posicionais e só nomeados,
+  `*args`, `**kwargs`, anotações e a anotação de retorno.
+  Docstrings são recuperadas, e uma declaração `global` ou
+  `nonlocal` é recuperada a partir dos armazenamentos que a exigem.
+  Chamadas de decorador viram linhas de decorador, e um lambda é
+  renderizado em linha.
+- A chamada `__build_class__` vira um comando `class` com bases e
+  palavras-chave de classe (`metaclass=...`), o corpo da classe
+  encaixado sem o prólogo `__module__`/`__qualname__`, métodos e
+  classes aninhadas incluídos, e o `super()` sem argumentos
+  recuperado a partir de `LOAD_SUPER_ATTR`.
+- Comprehensions de lista, conjunto e dicionário são embutidas pelo
+  CPython 3.12 (PEP 709): o prólogo de variáveis salvas é
+  reconhecido e as cláusulas são remontadas a partir do bytecode do
+  laço, incluindo vários `for`, cláusulas `if` com condições
+  compostas, alvos em tupla, alvos walrus e comprehensions
+  aninhadas. Uma expressão geradora mantém o próprio objeto de
+  código; o aninhamento `for`/`if`/`yield` dela é dobrado de volta
+  em cláusulas.
 
-Some forms compile to bytecode that does not determine a unique
-structured reading, and are normalised to an equivalent form: a loop
-`else` without `break` becomes the continuation after the loop, a
-conditional expression with a duplicated continuation becomes
-`if`/`else`, nested `with` items merge into one statement, a
-comprehension `if a and b` becomes `if a if b`, and a `global` or
-`nonlocal` declaration for a name that is only read is not written
-back. Local variable annotations are erased by the compiler and
-cannot be recovered. What is not recovered yet is reported, never
-guessed: `match` patterns beyond a simple comparison, async
-iteration (including async comprehensions), generic type parameters
-(`def f[T](...)`) and compound comprehension conditions whose jumps
-land on an intermediate segment stop reconstruction at a barrier
-with the statements before it kept.
+Algumas formas compilam para bytecode que não determina uma leitura
+estruturada única e são normalizadas para uma forma equivalente: um
+`else` de laço sem `break` vira a continuação depois do laço, uma
+expressão condicional com continuação duplicada vira `if`/`else`,
+itens `with` aninhados se fundem num comando só, um
+`if a and b` de comprehension vira `if a if b`, e uma declaração
+`global` ou `nonlocal` para um nome que só é lido não é escrita de
+volta. Anotações de variáveis locais são apagadas pelo compilador e
+não podem ser recuperadas. O que ainda não é recuperado é relatado,
+nunca adivinhado: padrões `match` além de uma comparação simples,
+iteração assíncrona (incluindo comprehensions assíncronas),
+parâmetros genéricos de tipo (`def f[T](...)`) e condições compostas
+de comprehension cujos saltos caem num segmento intermediário param
+a reconstrução numa barreira, mantendo os comandos anteriores a ela.
 
-Phase 5, the recovery metric:
+Fase 5, a métrica de recuperação:
 
-- `python -m descompilador stdlib --metric` compiles a pinned corpus
-  of 11 CPython 3.12 standard library modules, decompiles each one,
-  and compares ASTs. The corpus was pinned before measuring and
-  includes modules expected to fail, so the aggregate cannot be
-  inflated by selection. The same command measures any directory or
-  file, so the number can be checked against code the author did not
-  pick.
-- Three figures are reported: exact AST recovery, parseable
-  reconstruction, and statement recovery, the share of original
-  statements whose exact AST came back. A statement recovered in a
-  normalised equivalent form does not count, and a reconstruction
-  that does not parse scores zero, so the headline number is a floor.
-- Measured result on the pinned corpus: **1,538 of 3,998 statements
-  recovered (38.5%)**, 9 of 11 modules parseable, 1 of 11 exact and
-  complete. Small algorithmic modules recover almost completely
-  (`bisect.py` is exact at 100%); large modules stop at barriers, and
-  `urllib/parse.py` and `collections/__init__.py` produce output that
-  does not parse and therefore score zero. The full table, method and
-  barrier histogram are in [docs/recovery-report.md](docs/recovery-report.md).
+- `python -m descompilador stdlib --metric` compila um corpus fixo
+  de 11 módulos da biblioteca padrão do CPython 3.12, descompila
+  cada um e compara as ASTs. O corpus foi fixado antes de medir e
+  inclui módulos que devem falhar, então o total não pode ser
+  inflado por seleção. O mesmo comando mede qualquer diretório ou
+  arquivo, então o número pode ser conferido contra código que o
+  autor não escolheu.
+- Três números são relatados: recuperação exata de AST,
+  reconstrução legível e recuperação de comandos, a parcela dos
+  comandos originais cuja AST exata voltou. Um comando recuperado
+  numa forma equivalente normalizada não conta, e uma reconstrução
+  que não pode ser lida pontua zero, então o número principal é um
+  piso.
+- Resultado medido no corpus fixo: **1.538 de 3.998 comandos
+  recuperados (38,5%)**, 9 de 11 módulos legíveis, 1 de 11 exato e
+  completo. Módulos algorítmicos pequenos recuperam quase tudo
+  (`bisect.py` é exato, com 100%); módulos grandes param em
+  barreiras, e `urllib/parse.py` e `collections/__init__.py`
+  produzem saída que não pode ser lida e por isso pontuam zero. A
+  tabela completa, o método e o histograma de barreiras estão em
+  [docs/recovery-report.md](docs/recovery-report.md).
 
-Phase 6, the side-by-side view:
+Fase 6, a tela lado a lado:
 
-- [docs/index.html](docs/index.html) is a static page, plain
-  JavaScript, showing bytecode beside the reconstructed source for
-  five examples, with the original available on demand, a bytecode
-  filter, line wrapping and copy. Demonstration data is generated by
-  `tools/build_demo.py` from the decompiler itself, and a test fails
-  if the page data drifts from real decompiler output. One example is
-  a `match` statement that stops at a barrier, shown as a barrier.
-- Published demonstration:
+- [docs/index.html](docs/index.html) é uma página estática, em
+  JavaScript puro, mostrando o bytecode ao lado do código
+  reconstruído em cinco exemplos, com o original disponível sob
+  demanda, filtro de bytecode, quebra de linhas e cópia. Os dados da
+  demonstração são gerados por `tools/build_demo.py` a partir do
+  próprio descompilador, e um teste falha se os dados da página
+  divergirem da saída real do descompilador. Um exemplo é um comando
+  `match` que para numa barreira, mostrado como barreira.
+- Demonstração publicada:
   https://euowender.github.io/descompilador-python/
 
-## Roadmap
+## Roteiro
 
-1. `.pyc` reader and disassembler with tests and CI. **Done.**
-2. Expression reconstruction from the operand stack. **Done.**
-3. Control-flow reconstruction (`if`, `while`, `for`, `try`). **Done.**
-4. Functions, classes and comprehensions. **Done.**
-5. Recovery metric against a corpus of real programs, with an honest
-   report of what is not recovered. **Done.**
-6. Side-by-side bytecode and reconstructed-code view. **Done.**
+1. Leitor de `.pyc` e desmontador com testes e CI. **Pronto.**
+2. Reconstrução de expressões a partir da pilha de operandos. **Pronto.**
+3. Reconstrução do fluxo de controle (`if`, `while`, `for`, `try`). **Pronto.**
+4. Funções, classes e comprehensions. **Pronto.**
+5. Métrica de recuperação contra um corpus de programas reais, com
+   relatório honesto do que não é recuperado. **Pronto.**
+6. Tela de bytecode e código reconstruído lado a lado. **Pronto.**
 
-## Usage
+## Uso
 
 ```bash
 PYTHONPATH=src python -m descompilador module.pyc
@@ -164,13 +178,13 @@ PYTHONPATH=src python -m descompilador stdlib --metric
 PYTHONPATH=src python -m descompilador path/to/dir --metric --json
 ```
 
-`--source` prints the reconstructed module with function and class
-bodies spliced into the enclosing source. The JSON report carries
-the same reconstruction under `code.expressions`, with a `complete`
-flag and the list of unsupported instructions when a barrier stopped
-the recovery.
+`--source` imprime o módulo reconstruído com os corpos de função e
+classe encaixados no código que os envolve. O relatório JSON traz a
+mesma reconstrução em `code.expressions`, com uma flag `complete` e
+a lista de instruções não suportadas quando uma barreira parou a
+recuperação.
 
-Example, from the bundled sample module:
+Exemplo, a partir do módulo de amostra incluído:
 
 ```text
 def classify(value):
@@ -186,41 +200,46 @@ def total(values):
     return result
 ```
 
-## Security note
+## Nota de segurança
 
-The payload of a `.pyc` is marshalled data, and `marshal` is not a safe
-format for untrusted input. Only open `.pyc` files from sources you
-already trust. Header validation rejects foreign bytecode versions, but
-it does not make a hostile file safe.
+A carga útil de um `.pyc` é dado serializado com `marshal`, e
+`marshal` não é um formato seguro para entrada não confiável. Só
+abra arquivos `.pyc` de fontes em que você já confia. A validação do
+cabeçalho recusa bytecode de outra versão, mas não torna um arquivo
+hostil seguro.
 
-## Tests
+## Testes
 
 ```bash
 PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 
-The suite covers header parsing for both invalidation modes, foreign
-magic rejection, corrupt and non-code payloads, operand resolution,
-jump targets, block splitting, control-flow edges (including loop
-back-edges), nested code objects, every CLI mode and error path, and
-expression reconstruction: precedence round-trips verified by parsing
-the rendered source back to an equal AST, short-circuit and chained
-comparisons, calls, collections, f-strings, imports, tuple swaps and
-await/yield-from; and control-flow reconstruction: `if`/`elif`/`else`,
-compound conditions, `while`/`for` with `else`/`break`/`continue`,
-`try`/`except`/`else`/`finally`, `with`, `assert` and conditional
-expressions, round-tripped by AST, plus a semantic test that executes
-a reconstructed function body against the original; and definitions:
-signatures, decorators, classes with `super()`, closures, lambdas,
-comprehensions and generator expressions, round-tripped by AST, plus
-a semantic test that executes a reconstructed module; the recovery
-metric, including the rule that normalised forms do not count as exact
-and that the pinned standard library corpus is present; and the
-demonstration page, whose data must match live decompiler output and
-must declare its barrier example.
+A suíte cobre a leitura do cabeçalho nos dois modos de invalidação,
+recusa de número mágico estranho, cargas corrompidas e que não são
+código, resolução de operandos, destinos de salto, divisão em
+blocos, arestas de fluxo de controle (incluindo arestas para trás
+de laço), objetos de código aninhados, todos os modos e caminhos de
+erro da linha de comando, e a reconstrução de expressões: idas e
+voltas de precedência conferidas lendo o código renderizado de volta
+para uma AST igual, curto-circuito e comparações encadeadas,
+chamadas, coleções, f-strings, imports, trocas em tupla e
+await/yield-from; e a reconstrução do fluxo de controle:
+`if`/`elif`/`else`, condições compostas, `while`/`for` com
+`else`/`break`/`continue`, `try`/`except`/`else`/`finally`, `with`,
+`assert` e expressões condicionais, com ida e volta por AST, mais um
+teste semântico que executa um corpo de função reconstruído contra o
+original; e definições: assinaturas, decoradores, classes com
+`super()`, closures, lambdas, comprehensions e expressões
+geradoras, com ida e volta por AST, mais um teste semântico que
+executa um módulo reconstruído; a métrica de recuperação, incluindo
+a regra de que formas normalizadas não contam como exatas e de que
+o corpus fixo da biblioteca padrão está presente; e a página de
+demonstração, cujos dados precisam bater com a saída viva do
+descompilador e declarar o exemplo de barreira.
 
-## Requirements
+## Requisitos
 
-Python 3.12, standard library only. Bytecode produced by other
-versions is rejected by design; supporting several versions means a
-per-version opcode table, which is future work, not a silent fallback.
+Python 3.12, só biblioteca padrão. Bytecode produzido por outras
+versões é recusado por projeto; suportar várias versões significa
+uma tabela de opcodes por versão, o que é trabalho futuro, não uma
+alternativa silenciosa.

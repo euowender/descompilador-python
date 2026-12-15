@@ -1,9 +1,9 @@
-"""Generate docs/data.js for the side-by-side view (phase 6).
+"""Gera docs/data.js para a tela lado a lado (fase 6).
 
-Every example is compiled and decompiled here, at build time, by the
-real decompiler in src/. The page therefore shows genuine output,
-including the barrier example where recovery stops. Re-run after
-changing the decompiler:
+Cada exemplo é compilado e descompilado aqui, na geração, pelo
+descompilador real em src/. A página mostra saída genuína,
+inclusive o exemplo de barreira onde a recuperação para. Rode de
+novo depois de mudar o descompilador:
 
     PYTHONPATH=src python tools/build_demo.py
 """
@@ -22,9 +22,9 @@ from descompilador.metric import measure_stdlib_corpus
 EXAMPLES = [
     {
         "id": "classify",
-        "title": "Control flow",
-        "note": "An elif comes back as a nested if: equivalent code, "
-        "normalised form, and the strict metric says so.",
+        "title": "Fluxo de controle",
+        "note": "Um elif volta como if aninhado: código equivalente, "
+        "forma normalizada, e a métrica rigorosa registra isso.",
         "source": (
             "def classify(value):\n"
             "    if value > 0:\n"
@@ -36,9 +36,9 @@ EXAMPLES = [
     },
     {
         "id": "inventory",
-        "title": "Class and comprehension",
-        "note": "Methods, defaults and a list comprehension spliced back "
-        "into the class body.",
+        "title": "Classe e comprehension",
+        "note": "Métodos, valores padrão e uma comprehension de lista "
+        "recolocados no corpo da classe.",
         "source": (
             "class Inventory:\n"
             "    def __init__(self):\n"
@@ -54,9 +54,9 @@ EXAMPLES = [
     },
     {
         "id": "pipeline",
-        "title": "Loop, try and dict comprehension",
-        "note": "Exception handling inside a loop, recovered from the "
-        "exception table.",
+        "title": "Laço, try e comprehension de dicionário",
+        "note": "Tratamento de exceção dentro de um laço, recuperado a "
+        "partir da tabela de exceções.",
         "source": (
             "def summarise(rows):\n"
             "    totals = {}\n"
@@ -71,9 +71,9 @@ EXAMPLES = [
     },
     {
         "id": "decorator",
-        "title": "Decorator and closure",
-        "note": "A nested function, *args/**kwargs and an f-string, "
-        "recovered exactly.",
+        "title": "Decorador e closure",
+        "note": "Função aninhada, *args/**kwargs e uma f-string, "
+        "recuperados exatamente.",
         "source": (
             "def logged(fn):\n"
             "    def wrapper(*args, **kwargs):\n"
@@ -89,9 +89,9 @@ EXAMPLES = [
     },
     {
         "id": "barrier",
-        "title": "Barrier: match patterns",
-        "note": "What is not recovered is reported, never guessed. "
-        "Match patterns stop reconstruction at a barrier.",
+        "title": "Barreira: padrões match",
+        "note": "O que não é recuperado é relatado, nunca adivinhado. "
+        "Padrões match param a reconstrução numa barreira.",
         "source": (
             "def describe(value):\n"
             "    match value:\n"

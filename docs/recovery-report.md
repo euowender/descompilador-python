@@ -1,72 +1,71 @@
-# Recovery metric: CPython 3.12 standard library corpus
+# Métrica de recuperação: corpus da biblioteca padrão do CPython 3.12
 
-Method: compile each original module with CPython 3.12, decompile
-the bytecode, parse the reconstruction, and compare ASTs with
-docstrings removed from both sides. Statement recovery is the
-share of original statements whose exact AST appears in the
-reconstruction (multiset intersection). A statement recovered in
-a normalised equivalent form does not count, so the figure is a
-floor. Files whose reconstruction does not parse count as zero.
+Método: compilar cada módulo original com o CPython 3.12, descompilar
+o bytecode, ler a reconstrução e comparar as ASTs com as docstrings
+removidas dos dois lados. A recuperação de comandos é a parcela dos
+comandos originais cuja AST exata aparece na reconstrução
+(interseção de multiconjuntos). Um comando recuperado numa forma
+equivalente normalizada não conta, então o número é um piso.
+Arquivos cuja reconstrução não pode ser lida contam como zero.
 
-- Files measured: 11
-- Exact AST recovery: 1 of 11 files
-- Parseable reconstruction: 9 of 11 files
-- Complete without a barrier: 1 of 11 files
-- Statement recovery: 1538 of 3998 statements (38.5%)
+- Arquivos medidos: 11
+- Recuperação exata de AST: 1 de 11 arquivos
+- Reconstrução legível: 9 de 11 arquivos
+- Completo sem barreira: 1 de 11 arquivos
+- Recuperação de comandos: 1538 de 3998 comandos (38,5%)
 
-| Module | Statements | Recovered | Recovery | Exact | Parseable | Complete |
+| Módulo | Comandos | Recuperados | Recuperação | Exato | Legível | Completo |
 | --- | ---: | ---: | ---: | --- | --- | --- |
-| bisect.py | 49 | 49 | 100.0% | yes | yes | yes |
-| heapq.py | 248 | 169 | 68.1% | no | yes | no |
-| textwrap.py | 164 | 90 | 54.9% | no | yes | no |
-| string.py | 149 | 115 | 77.2% | no | yes | no |
-| calendar.py | 426 | 329 | 77.2% | no | yes | no |
-| fractions.py | 394 | 242 | 61.4% | no | yes | no |
-| json/decoder.py | 195 | 143 | 73.3% | no | yes | no |
-| statistics.py | 493 | 386 | 78.3% | no | yes | no |
-| urllib/parse.py | 608 | 0 | 0.0% | no | no | no |
-| collections/__init__.py | 852 | 0 | 0.0% | no | no | no |
-| random.py | 420 | 15 | 3.6% | no | yes | no |
+| bisect.py | 49 | 49 | 100.0% | sim | yes | sim |
+| heapq.py | 248 | 169 | 68.1% | não | sim | não |
+| textwrap.py | 164 | 90 | 54.9% | não | sim | não |
+| string.py | 149 | 115 | 77.2% | não | sim | não |
+| calendar.py | 426 | 329 | 77.2% | não | sim | não |
+| fractions.py | 394 | 242 | 61.4% | não | sim | não |
+| json/decoder.py | 195 | 143 | 73.3% | não | sim | não |
+| statistics.py | 493 | 386 | 78.3% | não | sim | não |
+| urllib/parse.py | 608 | 0 | 0.0% | não | no | não |
+| collections/__init__.py | 852 | 0 | 0.0% | não | no | não |
+| random.py | 420 | 15 | 3.6% | não | sim | não |
 
-## What stopped recovery
+## O que parou a recuperação
 
-- 1x BUILD_TUPLE: in _splitpasswd: operand stack underflow
-- 1x BUILD_TUPLE: in _splitvalue: operand stack underflow
-- 1x EXTENDED_ARG: in Fraction: in Fraction.__new__: this instruction form is not reconstructed yet
-- 1x EXTENDED_ARG: in Fraction: in Fraction.__pow__: this instruction form is not reconstructed yet
-- 1x EXTENDED_ARG: in TextCalendar: in TextCalendar.formatyear: this instruction form is not reconstructed yet
-- 1x EXTENDED_ARG: in TextWrapper: in TextWrapper._wrap_chunks: this instruction form is not reconstructed yet
-- 1x EXTENDED_ARG: in main: this instruction form is not reconstructed yet
-- 1x EXTENDED_ARG: in merge: this instruction form is not reconstructed yet
-- 1x EXTENDED_ARG: in py_scanstring: this instruction form is not reconstructed yet
-- 1x EXTENDED_ARG: this instruction form is not reconstructed yet
-- 1x FOR_ITER: in Calendar: in Calendar.itermonthdays4: for loop target form is not reconstructed yet
-- 1x FOR_ITER: in dedent: for loop target form is not reconstructed yet
-- 1x JUMP_BACKWARD: in _siftdown: backward jump outside a reconstructed loop
-- 1x JUMP_BACKWARD: in _siftdown_max: backward jump outside a reconstructed loop
-- 1x POP_JUMP_IF_FALSE: in Fraction: in Fraction.__eq__: compound condition with an intermediate jump is not reconstructed yet
-- 1x POP_JUMP_IF_FALSE: in Fraction: in Fraction._richcmp: compound condition with an intermediate jump is not reconstructed yet
-- 1x PUSH_EXC_INFO: in JSONArray: this instruction form is not reconstructed yet
-- 1x RERAISE: in JSONDecoder: in JSONDecoder.raw_decode: this instruction form is not reconstructed yet
-- 1x RERAISE: in JSONObject: this instruction form is not reconstructed yet
-- 1x RERAISE: in urlencode: this instruction form is not reconstructed yet
-- 1x STORE_SLICE: in UserList: in UserList.__init__: this instruction form is not reconstructed yet
-- 1x STORE_SLICE: in urljoin: this instruction form is not reconstructed yet
-- 1x SWAP: in Template: in Template.safe_substitute: in Template.safe_substitute.<locals>.convert: SWAP outside the operand stack
-- 1x SWAP: in _convert: SWAP outside the operand stack
-- 1x SWAP: in _exact_ratio: SWAP outside the operand stack
-- 1x SWAP: in _isfinite: SWAP outside the operand stack
-- 1x SWAP: in _mean_stdev: SWAP outside the operand stack
-- 1x SWAP: in correlation: SWAP outside the operand stack
+- 1x BUILD_TUPLE: em _splitpasswd: falta de operandos na pilha
+- 1x BUILD_TUPLE: em _splitvalue: falta de operandos na pilha
+- 1x EXTENDED_ARG: em Fraction: em Fraction.__new__: esta forma de instrução ainda não é reconstruída
+- 1x EXTENDED_ARG: em Fraction: em Fraction.__pow__: esta forma de instrução ainda não é reconstruída
+- 1x EXTENDED_ARG: em TextCalendar: em TextCalendar.formatyear: esta forma de instrução ainda não é reconstruída
+- 1x EXTENDED_ARG: em TextWrapper: em TextWrapper._wrap_chunks: esta forma de instrução ainda não é reconstruída
+- 1x EXTENDED_ARG: em main: esta forma de instrução ainda não é reconstruída
+- 1x EXTENDED_ARG: em merge: esta forma de instrução ainda não é reconstruída
+- 1x EXTENDED_ARG: em py_scanstring: esta forma de instrução ainda não é reconstruída
+- 1x EXTENDED_ARG: esta forma de instrução ainda não é reconstruída
+- 1x FOR_ITER: em Calendar: em Calendar.itermonthdays4: a forma do alvo do laço for ainda não é reconstruída
+- 1x FOR_ITER: em dedent: a forma do alvo do laço for ainda não é reconstruída
+- 1x JUMP_BACKWARD: em _siftdown: salto para trás fora de um laço reconstruído
+- 1x JUMP_BACKWARD: em _siftdown_max: salto para trás fora de um laço reconstruído
+- 1x POP_JUMP_IF_FALSE: em Fraction: em Fraction.__eq__: condição composta com salto intermediário ainda não é reconstruída
+- 1x POP_JUMP_IF_FALSE: em Fraction: em Fraction._richcmp: condição composta com salto intermediário ainda não é reconstruída
+- 1x PUSH_EXC_INFO: em JSONArray: esta forma de instrução ainda não é reconstruída
+- 1x RERAISE: em JSONDecoder: em JSONDecoder.raw_decode: esta forma de instrução ainda não é reconstruída
+- 1x RERAISE: em JSONObject: esta forma de instrução ainda não é reconstruída
+- 1x RERAISE: em urlencode: esta forma de instrução ainda não é reconstruída
+- 1x STORE_SLICE: em UserList: em UserList.__init__: esta forma de instrução ainda não é reconstruída
+- 1x STORE_SLICE: em urljoin: esta forma de instrução ainda não é reconstruída
+- 1x SWAP: em Template: em Template.safe_substitute: em Template.safe_substitute.<locals>.convert: SWAP fora da pilha de operandos
+- 1x SWAP: em _convert: SWAP fora da pilha de operandos
+- 1x SWAP: em _exact_ratio: SWAP fora da pilha de operandos
+- 1x SWAP: em _isfinite: SWAP fora da pilha de operandos
+- 1x SWAP: em _mean_stdev: SWAP fora da pilha de operandos
+- 1x SWAP: em correlation: SWAP fora da pilha de operandos
 
-## Reading the number
+## Lendo o número
 
-Small algorithmic modules recover almost completely. Large
-modules that use constructs outside the current scope, such as
-`match` patterns beyond a simple comparison and async iteration,
-stop at a barrier and keep only the statements before it, and a
-reconstruction that does not parse scores zero even when most of
-the module was understood. Normalised forms also score below
-their semantic value: an `elif` rebuilt as a nested `if` is
-correct code that this metric does not count as recovered.
-
+Módulos algorítmicos pequenos recuperam quase tudo. Módulos grandes
+que usam construções fora do escopo atual, como padrões `match`
+além de uma comparação simples e iteração assíncrona, param numa
+barreira e mantêm só os comandos anteriores a ela, e uma
+reconstrução que não pode ser lida pontua zero mesmo quando a maior
+parte do módulo foi entendida. Formas normalizadas também pontuam
+abaixo do valor semântico: um `elif` remontado como `if` aninhado é
+código correto que esta métrica não conta como recuperado.
