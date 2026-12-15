@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "descompilador-python"
-version = "0.4.0"
-description = "Python bytecode decompiler built in phases: .pyc reader, disassembler, basic blocks, control-flow edges, expression, control-flow, function, class and comprehension reconstruction"
+version = "1.0.0"
+description = "Python 3.12 bytecode decompiler: .pyc reader, disassembler, expression, control-flow, function, class and comprehension reconstruction, honest recovery metric and side-by-side bytecode view"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
